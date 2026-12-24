@@ -6,6 +6,7 @@ package com.skydive.mobile.core.model
 interface DeviceDriver {
     suspend fun captureSnapshot(includeScreenshot: Boolean): ScreenSnapshot
     suspend fun executeAction(action: UiAction): ActionResult
+    suspend fun waitForUiSettle(action: UiAction) {}
     fun showGuideHighlight(bounds: UiRect, label: String, spokenHint: String)
     fun showDryRunPreview(bounds: UiRect, label: String)
     fun clearOverlays()
@@ -26,6 +27,9 @@ interface CloudPlanner {
         snapshot: ScreenSnapshot,
         mode: ExecutionMode,
         history: List<String> = emptyList(),
+        stepIndex: Int = 1,
+        maxSteps: Int = 1,
+        reflectionHint: String? = null,
     ): CloudPlanResult
 }
 

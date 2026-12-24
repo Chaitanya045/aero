@@ -250,4 +250,333 @@ class OpenCodeGoClientTest {
         assertTrue(job.isCancelled)
         assertTrue("Expected cancellation well under 5s header delay, took ${elapsedMs}ms", elapsedMs < 2_000L)
     }
+
+    @Test
+    fun sendsReasoningEffortMultiStepContextAndReflectionHintInPayload() = runBlocking {
+        val responseBody = """
+            {
+              "model": "deepseek-v4.1-flash-fast",
+              "choices": [{
+                "message": {
+                  "role": "assistant",
+                  "tool_calls": [{
+                    "id": "call_finish",
+                    "type": "function",
+                    "function": {
+                      "name": "finish_task",
+                      "arguments": "{\"summary\": \"Turned off Dark Theme and opened Maps.\"}"
+                    }
+                  }]
+                }
+              }]
+            }
+        """.trimIndent()
+        server.enqueue(MockResponse().setResponseCode(200).setBody(responseBody))
+
+        val client = OpenCodeGoClient(
+            config = CloudConfig(
+                baseUrl = server.url("/zen/go/v1").toString(),
+                apiKey = "test-key",
+                modelId = "deepseek-v4.1-flash-fast",
+            ),
+        )
+        val snapshot = ScreenSnapshot(
+            generation = 2L,
+            timestampMs = 2000L,
+            packageName = "com.google.android.apps.maps",
+            screenWidth = 1080,
+            screenHeight = 2400,
+            nodes = emptyList(),
+        )
+
+        val result = client.planNextAction(
+            userCommand = "Turn off Dark Theme and tap Open Maps",
+            snapshot = snapshot,
+            mode = ExecutionMode.ACT,
+            history = listOf("Step 1: Toggle Dark Theme (ok)", "Step 2: Open Maps (ok)"),
+            stepIndex = 3,
+            maxSteps = 10,
+            reflectionHint = "Step 2 produced no visible UI change. Try another element.",
+        )
+
+        val recorded = server.takeRequest()
+        val requestJson = json.parseToJsonElement(recorded.body.readUtf8()).jsonObject
+        assertEquals("low", requestJson["reasoning_effort"]?.jsonPrimitive?.content)
+
+        val userPrompt = requestJson["messages"]!!.jsonArray[1].jsonObject["content"]!!.jsonPrimitive.content
+        assertTrue(userPrompt.contains("Original goal: Turn off Dark Theme and tap Open Maps"))
+        assertTrue(userPrompt.contains("Step 3 of 10"))
+        assertTrue(userPrompt.contains("Completed steps:"))
+        assertTrue(userPrompt.contains("Reflection: Step 2 produced no visible UI change."))
+
+        val finish = result.action as UiAction.FinishTask
+        assertEquals("Turned off Dark Theme and opened Maps.", finish.summary)
+        assertEquals("Turned off Dark Theme and opened Maps.", result.spokenReply)
+    }
+
+    @Test
+    fun parsesWaitAskUserAndLongPressToolsFromToolCallsAndEmbeddedJson() = runBlocking {
+        val snapshot = ScreenSnapshot(
+            generation = 1L,
+            timestampMs = 1000L,
+            packageName = "com.example.app",
+            screenWidth = 1080,
+            screenHeight = 2000,
+            nodes = listOf(
+                UiNode(
+                    id = 4,
+                    text = "Message Draft",
+                    bounds = UiRect(100, 400, 900, 600),
+                    clickable = true,
+                ),
+            ),
+        )
+        val client = OpenCodeGoClient(
+            config = CloudConfig(
+                baseUrl = server.url("/zen/go/v1").toString(),
+                apiKey = "test-key",
+                modelId = "gpt-6-luna",
+            ),
+        )
+
+        // 1. wait tool (seconds -> clamped ms)
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "model": "gpt-6-luna",
+                  "choices": [{
+                    "message": {
+                      "role": "assistant",
+                      "tool_calls": [{
+                        "id": "call_wait",
+                        "type": "function",
+                        "function": {
+                          "name": "wait",
+                          "arguments": "{\"seconds\": 1.5, \"reason\": \"Waiting for video results\"}"
+                        }
+                      }]
+                    }
+                  }]
+                }
+                """.trimIndent(),
+            ),
+        )
+        val waitResult = client.planNextAction("open youtube and play lo-fi", snapshot, ExecutionMode.ACT)
+        val waitAction = waitResult.action as UiAction.Wait
+        assertEquals(1500L, waitAction.durationMs)
+        assertEquals("Waiting for video results", waitAction.intentReason)
+
+        // 2. ask_user tool
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "model": "gpt-6-luna",
+                  "choices": [{
+                    "message": {
+                      "role": "assistant",
+                      "tool_calls": [{
+                        "id": "call_ask",
+                        "type": "function",
+                        "function": {
+                          "name": "ask_user",
+                          "arguments": "{\"question\": \"Which Alex would you like to message?\"}"
+                        }
+                      }]
+                    }
+                  }]
+                }
+                """.trimIndent(),
+            ),
+        )
+        val askResult = client.planNextAction("message alex", snapshot, ExecutionMode.ACT)
+        val askAction = askResult.action as UiAction.AskUser
+        assertEquals("Which Alex would you like to message?", askAction.question)
+        assertEquals("Which Alex would you like to message?", askResult.spokenReply)
+
+        // 3. long_press tool via embedded JSON fallback snapping to node_id = 4
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "model": "gpt-6-luna",
+                  "choices": [{
+                    "message": {
+                      "role": "assistant",
+                      "content": "```json\n{\"tool\": \"long_press\", \"arguments\": {\"node_id\": 4, \"duration_ms\": 800, \"reason\": \"Open context menu\"}}\n```"
+                    }
+                  }]
+                }
+                """.trimIndent(),
+            ),
+        )
+        val lpResult = client.planNextAction("long press draft", snapshot, ExecutionMode.ACT)
+        val lpAction = lpResult.action as UiAction.LongPress
+        assertEquals(500, lpAction.x)
+        assertEquals(500, lpAction.y)
+        assertEquals(800L, lpAction.durationMs)
+        assertEquals("Open context menu", lpAction.intentReason)
+    }
+
+    @Test
+    fun testConnectionUsesLowReasoningEffortAnd128TokensForReasoningModels() = runBlocking {
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "model": "deepseek-v4.1-flash-fast",
+                  "choices": [{ "message": { "role": "assistant", "content": "OK" } }]
+                }
+                """.trimIndent(),
+            ),
+        )
+        val client = OpenCodeGoClient(
+            config = CloudConfig(
+                baseUrl = server.url("/zen/go/v1").toString(),
+                apiKey = "test-key",
+                modelId = "deepseek-v4.1-flash-fast",
+            ),
+        )
+
+        val result = client.testConnection()
+        assertTrue(result.isSuccess)
+        val recorded = server.takeRequest()
+        val requestJson = json.parseToJsonElement(recorded.body.readUtf8()).jsonObject
+        assertEquals("low", requestJson["reasoning_effort"]?.jsonPrimitive?.content)
+        assertEquals("128", requestJson["max_tokens"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun handlesNullToolCallsNullUsageArrayContentAndProseEmbeddedJsonSafely() = runBlocking {
+        val snapshot = ScreenSnapshot(
+            generation = 1L,
+            timestampMs = 1000L,
+            packageName = "com.example.app",
+            screenWidth = 1080,
+            screenHeight = 2400,
+            nodes = listOf(
+                UiNode(id = 3, text = "Search", bounds = UiRect(100, 200, 500, 320), clickable = true),
+            ),
+        )
+        val client = OpenCodeGoClient(
+            config = CloudConfig(
+                baseUrl = server.url("/zen/go/v1").toString(),
+                apiKey = "test-key",
+                modelId = "gpt-6-luna",
+            ),
+        )
+
+        // 1. tool_calls: null, usage: null, array-shaped content with prose-preceded JSON without backticks.
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "model": "gpt-6-luna",
+                  "usage": null,
+                  "choices": [{
+                    "message": {
+                      "role": "assistant",
+                      "tool_calls": null,
+                      "content": [
+                        { "type": "text", "text": "Sure, tapping Search now: {\"tool\": \"tap\", \"arguments\": {\"node_id\": 3, \"reason\": \"Tap Search\"}}" }
+                      ]
+                    }
+                  }]
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val result = client.planNextAction("tap search", snapshot, ExecutionMode.ACT)
+        val tap = result.action as UiAction.Tap
+        assertEquals(3, tap.nodeId)
+        assertEquals(300, tap.x)
+        assertEquals(260, tap.y)
+        assertTrue(result.rawError == null)
+
+        // Verify plan payload uses max_tokens=1536 and includes com.skydive.mobile self-click rule.
+        val recorded = server.takeRequest()
+        val requestJson = json.parseToJsonElement(recorded.body.readUtf8()).jsonObject
+        assertEquals("1536", requestJson["max_tokens"]?.jsonPrimitive?.content)
+        val systemPrompt = requestJson["messages"]!!.jsonArray[0].jsonObject["content"]!!.jsonPrimitive.content
+        assertTrue(systemPrompt.contains("com.skydive.mobile"))
+        assertTrue(systemPrompt.contains("open_app(app_name=...)"))
+        assertTrue(systemPrompt.contains("AERO Test Lab"))
+    }
+
+    @Test
+    fun rejectsTapAndLongPressWhenNeitherValidNodeIdNorCoordinatesProvided() = runBlocking {
+        val snapshot = ScreenSnapshot(
+            generation = 1L,
+            timestampMs = 1000L,
+            packageName = "com.example.app",
+            screenWidth = 1080,
+            screenHeight = 2400,
+            nodes = listOf(
+                UiNode(id = 1, text = "Only Node", bounds = UiRect(100, 100, 200, 200), clickable = true),
+            ),
+        )
+        val client = OpenCodeGoClient(
+            config = CloudConfig(
+                baseUrl = server.url("/zen/go/v1").toString(),
+                apiKey = "test-key",
+                modelId = "gpt-6-luna",
+            ),
+        )
+
+        // Missing both valid node_id and coordinates on tap -> must NOT tap (500, 500)!
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "model": "gpt-6-luna",
+                  "choices": [{
+                    "message": {
+                      "role": "assistant",
+                      "tool_calls": [{
+                        "id": "call_bad_tap",
+                        "type": "function",
+                        "function": {
+                          "name": "tap",
+                          "arguments": "{\"node_id\": 99, \"label\": \"Ghost Button\"}"
+                        }
+                      }]
+                    }
+                  }]
+                }
+                """.trimIndent(),
+            ),
+        )
+        val tapResult = client.planNextAction("tap ghost", snapshot, ExecutionMode.ACT)
+        val tapSpeak = tapResult.action as UiAction.SpeakOnly
+        assertEquals("Could not pinpoint target coordinates.", tapSpeak.message)
+
+        // Missing y coordinate on long_press -> must NOT long-press (500, 500)!
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "model": "gpt-6-luna",
+                  "choices": [{
+                    "message": {
+                      "role": "assistant",
+                      "tool_calls": [{
+                        "id": "call_bad_lp",
+                        "type": "function",
+                        "function": {
+                          "name": "long_press",
+                          "arguments": "{\"x\": 300}"
+                        }
+                      }]
+                    }
+                  }]
+                }
+                """.trimIndent(),
+            ),
+        )
+        val lpResult = client.planNextAction("long press ghost", snapshot, ExecutionMode.ACT)
+        val lpSpeak = lpResult.action as UiAction.SpeakOnly
+        assertEquals("Could not pinpoint target coordinates.", lpSpeak.message)
+    }
 }

@@ -173,4 +173,81 @@ class LocalCommandRouterTest {
         assertNull(router.route("find the cheapest flight to tokyo", snap))
         assertNull(router.route("open maps and then send $25 to alex", snap))
     }
+
+    @Test
+    fun routesSingleStepToggleWhenMatchingInteractiveNodeIsVisible() {
+        val router = LocalCommandRouter()
+        val snap = sampleSnapshot()
+
+        val toggle = router.route("toggle dark mode", snap)
+        assertNotNull(toggle)
+        val toggleAction = toggle!!.action as UiAction.Tap
+        assertEquals(3, toggleAction.nodeId)
+        assertEquals("Dark Mode", toggleAction.label)
+        assertEquals("LOCAL_TOGGLE", toggle.routeLabel)
+
+        val turnOff = router.route("turn off dark mode", snap)
+        assertNotNull(turnOff)
+        assertEquals(3, (turnOff!!.action as UiAction.Tap).nodeId)
+
+        val turnOn = router.route("turn on dark mode", snap)
+        assertNotNull(turnOn)
+        assertEquals(3, (turnOn!!.action as UiAction.Tap).nodeId)
+
+        // When no matching toggle node is visible on screen, escalate to multi-step cloud loop.
+        assertNull(router.route("turn off wifi", snap))
+        assertNull(router.route("toggle bluetooth", snap))
+    }
+
+    @Test
+    fun escalatesCompoundAndMultiClauseCommandsToMultiStepLoop() {
+        val router = LocalCommandRouter()
+        val snap = sampleSnapshot()
+
+        assertNull(router.route("Turn off Dark Mode and tap Settings", snap))
+        assertNull(router.route("Turn off Dark Theme and tap Open Maps", snap))
+        assertNull(router.route("Open YouTube and search lo-fi beats", snap))
+        assertNull(router.route("Open YouTube search lo-fi beats", snap))
+        assertNull(router.route("Open Spotify play chill beats", snap))
+        assertNull(router.route("Open Settings, turn off Wi-Fi", snap))
+        assertNull(router.route("Open Maps & find coffee", snap))
+        assertNull(router.route("Open Settings then toggle Dark Mode", snap))
+        assertNull(router.route("Tap Settings after scrolling down", snap))
+        assertNull(router.route("Scroll down and tap Settings", snap))
+        assertNull(router.route("Open WhatsApp message Alex", snap))
+    }
+
+    @Test
+    fun normalizesTrailingSentencePunctuationAndNaturalCommasOnTierZero() {
+        val router = LocalCommandRouter()
+        val snap = sampleSnapshot()
+
+        val stop = router.route("Stop.", snap)
+        assertNotNull(stop)
+        assertTrue(stop!!.action is UiAction.Stop)
+
+        val cancel = router.route("Cancel!", snap)
+        assertNotNull(cancel)
+        assertTrue(cancel!!.action is UiAction.Stop)
+
+        val back = router.route("Go back.", snap)
+        assertNotNull(back)
+        assertTrue(back!!.action is UiAction.GoBack)
+
+        val scrollDot = router.route("Scroll down.", snap)
+        assertNotNull(scrollDot)
+        assertEquals(ScrollDirection.DOWN, (scrollDot!!.action as UiAction.Scroll).direction)
+
+        val scrollPlease = router.route("Scroll down, please", snap)
+        assertNotNull(scrollPlease)
+        assertEquals(ScrollDirection.DOWN, (scrollPlease!!.action as UiAction.Scroll).direction)
+
+        val openSettings = router.route("Open settings.", snap)
+        assertNotNull(openSettings)
+        assertEquals("android.settings.SETTINGS", (openSettings!!.action as UiAction.OpenApp).deepLinkUri)
+
+        val typeWithComma = router.route("Type hello, world", snap)
+        assertNotNull(typeWithComma)
+        assertEquals("hello, world", (typeWithComma!!.action as UiAction.TypeText).text)
+    }
 }

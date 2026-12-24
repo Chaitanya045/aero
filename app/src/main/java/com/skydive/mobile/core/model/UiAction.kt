@@ -80,6 +80,21 @@ sealed interface UiAction {
         override val intentReason: String = "Highlight target for user",
     ) : UiAction
 
+    data class Wait(
+        val durationMs: Long = 1000L,
+        override val intentReason: String = "Wait for screen to settle",
+    ) : UiAction
+
+    data class AskUser(
+        val question: String,
+        override val intentReason: String = question,
+    ) : UiAction
+
+    data class FinishTask(
+        val summary: String,
+        override val intentReason: String = summary,
+    ) : UiAction
+
     data class SpeakOnly(
         val message: String,
         override val intentReason: String = "Reply to user",

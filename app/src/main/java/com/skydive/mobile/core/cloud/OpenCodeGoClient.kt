@@ -4,6 +4,7 @@ import com.skydive.mobile.core.model.CloudConfig
 import com.skydive.mobile.core.model.CloudPlanResult
 import com.skydive.mobile.core.model.CloudPlanner
 import com.skydive.mobile.core.model.ExecutionMode
+import com.skydive.mobile.core.model.OpenCodeGoModels
 import com.skydive.mobile.core.model.ScreenSnapshot
 import com.skydive.mobile.core.model.ScrollDirection
 import com.skydive.mobile.core.model.UiAction
@@ -13,6 +14,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -25,9 +27,6 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
@@ -47,6 +46,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 /**
  * OpenCode Go OpenAI-compatible multimodal tool-calling cloud planner (Tier 1).
@@ -73,6 +73,9 @@ class OpenCodeGoClient(
         snapshot: ScreenSnapshot,
         mode: ExecutionMode,
         history: List<String>,
+        stepIndex: Int,
+        maxSteps: Int,
+        reflectionHint: String?,
     ): CloudPlanResult = withContext(Dispatchers.IO) {
         val config = configProvider()
         if (!config.isConfigured) {
@@ -93,6 +96,9 @@ class OpenCodeGoClient(
             snapshot = snapshot,
             mode = mode,
             history = history,
+            stepIndex = stepIndex,
+            maxSteps = maxSteps,
+            reflectionHint = reflectionHint,
         )
 
         val timing = CallTimingTracker()
@@ -143,7 +149,7 @@ class OpenCodeGoClient(
     }
 
     /**
-     * Lightweight 16-token live key verification ping for the Settings screen.
+     * Lightweight live key verification ping for the Settings screen.
      */
     suspend fun testConnection(): Result<Pair<String, Long>> = withContext(Dispatchers.IO) {
         val config = configProvider()
@@ -151,10 +157,14 @@ class OpenCodeGoClient(
             return@withContext Result.failure(IllegalStateException("OpenCode Go API key is not configured"))
         }
 
+        val reasoningEffort = resolveReasoningEffort(config.modelId)
         val payload = buildJsonObject {
             put("model", config.modelId)
-            put("max_tokens", 16)
+            put("max_tokens", 128)
             put("temperature", 0.0)
+            if (reasoningEffort != null) {
+                put("reasoning_effort", reasoningEffort)
+            }
             putJsonArray("messages") {
                 addJsonObject {
                     put("role", "user")
@@ -174,19 +184,14 @@ class OpenCodeGoClient(
                     IOException("HTTP ${response.code}: ${bodyText.take(200)}"),
                 )
             }
-            val root = json.parseToJsonElement(bodyText).jsonObject
-            val reply = root["choices"]
-                ?.jsonArray
+            val root = runCatching { json.parseToJsonElement(bodyText) }.getOrNull().asObjectOrNull()
+            val message = root?.get("choices")
+                .asArrayOrNull()
                 ?.firstOrNull()
-                ?.jsonObject
+                .asObjectOrNull()
                 ?.get("message")
-                ?.jsonObject
-                ?.get("content")
-                ?.jsonPrimitive
-                ?.contentOrNull
-                ?.trim()
-                ?.ifBlank { "OK" }
-                ?: "OK"
+                .asObjectOrNull()
+            val reply = extractContentText(message?.get("content")).ifBlank { "OK" }
             Result.success(reply to latencyMs)
         } catch (ce: CancellationException) {
             throw ce
@@ -249,17 +254,29 @@ class OpenCodeGoClient(
             .build()
     }
 
+    private fun resolveReasoningEffort(modelId: String): String? {
+        val spec = OpenCodeGoModels.specFor(modelId)
+        if (spec != null) return spec.reasoningEffort
+        return if (modelId in DEFAULT_LOW_REASONING_MODELS) "low" else null
+    }
+
     private fun buildPlanPayload(
         modelId: String,
         userCommand: String,
         snapshot: ScreenSnapshot,
         mode: ExecutionMode,
         history: List<String>,
+        stepIndex: Int,
+        maxSteps: Int,
+        reflectionHint: String?,
     ): JsonObject = buildJsonObject {
         put("model", modelId)
         put("temperature", 0.1)
-        put("max_tokens", 512)
+        put("max_tokens", 1536)
         put("tool_choice", "auto")
+        resolveReasoningEffort(modelId)?.let { effort ->
+            put("reasoning_effort", effort)
+        }
 
         putJsonArray("messages") {
             addJsonObject {
@@ -268,7 +285,15 @@ class OpenCodeGoClient(
             }
             addJsonObject {
                 put("role", "user")
-                val textPrompt = buildUserPrompt(userCommand, snapshot, mode, history)
+                val textPrompt = buildUserPrompt(
+                    userCommand = userCommand,
+                    snapshot = snapshot,
+                    mode = mode,
+                    history = history,
+                    stepIndex = stepIndex,
+                    maxSteps = maxSteps,
+                    reflectionHint = reflectionHint,
+                )
                 val jpeg = snapshot.jpegBytes
                 if (jpeg != null && jpeg.isNotEmpty()) {
                     val encoded = Base64.getEncoder().encodeToString(jpeg)
@@ -294,16 +319,26 @@ class OpenCodeGoClient(
     }
 
     private fun buildSystemPrompt(mode: ExecutionMode): String = buildString {
-        append("You are AERO (Android Edge Real-time Operator), an Android voice-and-vision assistant. ")
-        append("Choose exactly one tool call for the next step. ")
-        append("Prefer referencing an exact [id] node_id from the UI tree whenever available; ")
-        append("otherwise provide normalized 0-999 coordinates (x, y) relative to the screen. ")
-        append("Prefer open_app for launching apps, tap/type_text/scroll for UI actions, ")
-        append("guide_highlight to point at elements without clicking, and speak_only to answer questions. ")
+        append("You are AERO (Android Edge Real-time Operator), an autonomous multi-step Android voice-and-vision agent. ")
+        append("When a screenshot is attached, numbered Set-of-Mark boxes [id] are drawn directly on interactive elements ")
+        append("and match the [id] entries in the UI tree. Always prefer tap(node_id=...) or long_press(node_id=...) over raw (x, y) ")
+        append("whenever a matching [id] exists; only fall back to normalized 0-999 coordinates (x, y) if no [id] covers the target. ")
+        append("Multi-step workflow: execute exactly ONE atomic tool call per turn toward the Original goal, ")
+        append("then inspect the updated screen on the next turn. ")
+        append("As soon as the entire goal is visibly completed on screen, immediately call finish_task(summary) — ")
+        append("NEVER repeat already completed actions! ")
+        append("Use open_app (including deep_link_uri shortcuts when faster) to jump directly to apps, searches, or Android settings; ")
+        append("use wait(seconds, reason) only if the screen is actively loading; ")
+        append("use ask_user(question) if essential user input or disambiguation is missing; ")
+        append("use speak_only(message) for direct informational answers that require no screen interaction. ")
+        append("CRITICAL: If Current screen Package is com.skydive.mobile and is NOT AERO Test Lab, ")
+        append("NEVER call tap() on AERO's own buttons (such as Manage, Settings, or Test Lab unless the user explicitly asked to open Test Lab). ")
+        append("ALWAYS call open_app(app_name=...) or go_home() to navigate to the target app! ")
+        append("If the user asks to open Test Lab (AERO Test Lab), tap the Test Lab button on screen. ")
         if (mode == ExecutionMode.GUIDE) {
-            append("CURRENT MODE IS GUIDE: NEVER call mutating tools; ONLY call guide_highlight or speak_only. ")
+            append("CURRENT MODE IS GUIDE: NEVER call mutating tools; ONLY call guide_highlight, ask_user, finish_task, or speak_only. ")
         }
-        append("Keep reasons and spoken replies concise and plain-English.")
+        append("Keep reasons, questions, and spoken summaries concise and plain-English.")
     }
 
     private fun buildUserPrompt(
@@ -311,14 +346,21 @@ class OpenCodeGoClient(
         snapshot: ScreenSnapshot,
         mode: ExecutionMode,
         history: List<String>,
+        stepIndex: Int,
+        maxSteps: Int,
+        reflectionHint: String?,
     ): String = buildString {
         append("Mode: ").append(mode.name).append('\n')
-        append("User command: ").append(userCommand).append('\n')
+        append("Original goal: ").append(userCommand).append('\n')
+        append("Step ").append(stepIndex).append(" of ").append(maxSteps).append('\n')
         if (history.isNotEmpty()) {
-            append("Recent steps:\n")
-            history.takeLast(5).forEach { step ->
-                append("- ").append(step).append('\n')
+            append("Completed steps:\n")
+            history.takeLast(8).forEachIndexed { idx, step ->
+                append(idx + 1).append(". ").append(step).append('\n')
             }
+        }
+        if (!reflectionHint.isNullOrBlank()) {
+            append("Reflection: ").append(reflectionHint.trim()).append('\n')
         }
         append("Current screen:\n")
         append(snapshot.toCompactTreePrompt())
@@ -327,12 +369,23 @@ class OpenCodeGoClient(
     private fun buildToolDefinitions() = buildJsonArray {
         addTool(
             name = "tap",
-            description = "Tap an element by exact node_id from the UI tree or normalized 0-999 coordinates.",
+            description = "Tap an element by exact Set-of-Mark [id] node_id (preferred) or normalized 0-999 coordinates.",
             properties = mapOf(
-                "node_id" to ("integer" to "Exact [id] from UI tree when available"),
-                "x" to ("integer" to "Normalized horizontal coordinate 0-999"),
-                "y" to ("integer" to "Normalized vertical coordinate 0-999"),
+                "node_id" to ("integer" to "Exact [id] from Set-of-Mark boxes / UI tree when available"),
+                "x" to ("integer" to "Normalized horizontal coordinate 0-999 (fallback only)"),
+                "y" to ("integer" to "Normalized vertical coordinate 0-999 (fallback only)"),
                 "label" to ("string" to "Human-readable target label"),
+                "reason" to ("string" to "Brief plain-English reason"),
+            ),
+        )
+        addTool(
+            name = "long_press",
+            description = "Long-press an element by exact [id] node_id or normalized 0-999 coordinates.",
+            properties = mapOf(
+                "node_id" to ("integer" to "Exact [id] from Set-of-Mark boxes / UI tree when available"),
+                "x" to ("integer" to "Normalized horizontal coordinate 0-999 (fallback only)"),
+                "y" to ("integer" to "Normalized vertical coordinate 0-999 (fallback only)"),
+                "duration_ms" to ("integer" to "Hold duration in milliseconds (default 650)"),
                 "reason" to ("string" to "Brief plain-English reason"),
             ),
         )
@@ -359,10 +412,17 @@ class OpenCodeGoClient(
         )
         addTool(
             name = "open_app",
-            description = "Launch an Android app or deep link intent.",
+            description = "Launch an Android app or direct deep link / settings intent shortcut. " +
+                "Supported deep_link_uri examples: " +
+                "https://www.youtube.com/results?search_query=..., " +
+                "geo:0,0?q=..., " +
+                "android.settings.WIFI_SETTINGS, " +
+                "android.settings.DISPLAY_SETTINGS, " +
+                "android.settings.BLUETOOTH_SETTINGS, " +
+                "android.settings.SETTINGS.",
             properties = mapOf(
                 "app_name" to ("string" to "App display name"),
-                "deep_link_uri" to ("string" to "Optional Android intent action or URI"),
+                "deep_link_uri" to ("string" to "Optional Android intent action or URI (e.g. https://www.youtube.com/results?search_query=lo-fi+beats, geo:0,0?q=coffee, android.settings.WIFI_SETTINGS)"),
                 "reason" to ("string" to "Brief plain-English reason"),
             ),
             required = listOf("app_name"),
@@ -376,6 +436,30 @@ class OpenCodeGoClient(
             name = "go_home",
             description = "Return to the Android Home screen.",
             properties = mapOf("reason" to ("string" to "Brief plain-English reason")),
+        )
+        addTool(
+            name = "wait",
+            description = "Pause briefly while the screen or app finishes loading.",
+            properties = mapOf(
+                "seconds" to ("number" to "Seconds to wait (clamped to 0.3-4.0)"),
+                "reason" to ("string" to "Brief plain-English reason"),
+            ),
+        )
+        addTool(
+            name = "ask_user",
+            description = "Ask the user a brief clarifying question and pause until they answer.",
+            properties = mapOf(
+                "question" to ("string" to "Concise plain-English question for the user"),
+            ),
+            required = listOf("question"),
+        )
+        addTool(
+            name = "finish_task",
+            description = "Declare the Original goal complete once the result is visibly achieved on screen.",
+            properties = mapOf(
+                "summary" to ("string" to "Concise plain-English summary of what was completed"),
+            ),
+            required = listOf("summary"),
         )
         addTool(
             name = "guide_highlight",
@@ -439,16 +523,25 @@ class OpenCodeGoClient(
         transportMs: Long,
         inferenceMs: Long,
     ): CloudPlanResult {
-        val root = json.parseToJsonElement(bodyText).jsonObject
-        val modelId = root["model"]?.jsonPrimitive?.contentOrNull?.ifBlank { fallbackModelId } ?: fallbackModelId
-        val estimatedCostUsd = estimateCostUsd(root["usage"]?.jsonObject)
+        val root = runCatching { json.parseToJsonElement(bodyText) }.getOrNull().asObjectOrNull()
+            ?: return CloudPlanResult(
+                action = UiAction.SpeakOnly("No response received from cloud planner."),
+                spokenReply = "No response received from cloud planner.",
+                modelId = fallbackModelId,
+                transportMs = transportMs,
+                inferenceMs = inferenceMs,
+                estimatedCostUsd = DEFAULT_ESTIMATED_CALL_COST_USD,
+                rawError = "Malformed JSON root",
+            )
+        val modelId = root["model"].asStringOrNull()?.ifBlank { fallbackModelId } ?: fallbackModelId
+        val estimatedCostUsd = estimateCostUsd(root["usage"].asObjectOrNull())
 
         val message = root["choices"]
-            ?.jsonArray
+            .asArrayOrNull()
             ?.firstOrNull()
-            ?.jsonObject
+            .asObjectOrNull()
             ?.get("message")
-            ?.jsonObject
+            .asObjectOrNull()
             ?: return CloudPlanResult(
                 action = UiAction.SpeakOnly("No response received from cloud planner."),
                 spokenReply = "No response received from cloud planner.",
@@ -459,17 +552,17 @@ class OpenCodeGoClient(
                 rawError = "Empty choices array",
             )
 
-        val contentText = message["content"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val contentText = extractContentText(message["content"])
 
         // 1. Primary path: OpenAI tool_calls[0].
-        val toolCall = message["tool_calls"]?.jsonArray?.firstOrNull()?.jsonObject
+        val toolCall = message["tool_calls"].asArrayOrNull()?.firstOrNull().asObjectOrNull()
         if (toolCall != null) {
-            val fn = toolCall["function"]?.jsonObject
-            val fnName = fn?.get("name")?.jsonPrimitive?.contentOrNull.orEmpty()
+            val fn = toolCall["function"].asObjectOrNull()
+            val fnName = fn?.get("name").asStringOrNull().orEmpty()
             val argsObj = parseArgumentsObject(fn?.get("arguments"))
             if (fnName.isNotBlank()) {
                 val action = buildActionFromTool(fnName, argsObj, snapshot)
-                val reply = contentText.ifBlank { action.intentReason }
+                val reply = resolveSpokenReply(action, contentText)
                 return CloudPlanResult(
                     action = action,
                     spokenReply = reply,
@@ -484,15 +577,14 @@ class OpenCodeGoClient(
         // 2. Fallback path: JSON payload embedded inside message.content.
         val fallbackObj = extractEmbeddedJsonObject(contentText)
         if (fallbackObj != null) {
-            val toolName = fallbackObj["tool"]?.jsonPrimitive?.contentOrNull
-                ?: fallbackObj["action"]?.jsonPrimitive?.contentOrNull
-                ?: fallbackObj["name"]?.jsonPrimitive?.contentOrNull
+            val toolName = fallbackObj["tool"].asStringOrNull()
+                ?: fallbackObj["action"].asStringOrNull()
+                ?: fallbackObj["name"].asStringOrNull()
             if (!toolName.isNullOrBlank()) {
                 val argsObj = fallbackObj["arguments"]?.let { parseArgumentsObject(it) } ?: fallbackObj
                 val action = buildActionFromTool(toolName, argsObj, snapshot)
-                val reply = fallbackObj["spoken_reply"]?.jsonPrimitive?.contentOrNull
-                    ?.ifBlank { action.intentReason }
-                    ?: action.intentReason
+                val fallbackReply = fallbackObj["spoken_reply"].asStringOrNull()?.trim().orEmpty()
+                val reply = resolveSpokenReply(action, fallbackReply)
                 return CloudPlanResult(
                     action = action,
                     spokenReply = reply,
@@ -516,27 +608,78 @@ class OpenCodeGoClient(
         )
     }
 
+    private fun extractContentText(element: JsonElement?): String = when (element) {
+        is JsonPrimitive -> element.contentOrNull?.trim().orEmpty()
+        is JsonArray -> element.mapNotNull { part ->
+            when (part) {
+                is JsonPrimitive -> part.contentOrNull
+                is JsonObject -> part["text"].asStringOrNull() ?: part["content"].asStringOrNull()
+                else -> null
+            }
+        }.joinToString("\n").trim()
+        else -> ""
+    }
+
+    private fun resolveSpokenReply(action: UiAction, fallbackText: String): String = when (action) {
+        is UiAction.FinishTask -> action.summary
+        is UiAction.AskUser -> action.question
+        is UiAction.SpeakOnly -> action.message
+        else -> fallbackText.ifBlank { action.intentReason }
+    }
+
     private fun parseArgumentsObject(element: JsonElement?): JsonObject {
         if (element == null) return JsonObject(emptyMap())
         if (element is JsonObject) return element
-        val raw = (element as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        val raw = element.asStringOrNull()?.trim().orEmpty()
         if (raw.isEmpty()) return JsonObject(emptyMap())
-        return runCatching { json.parseToJsonElement(raw).jsonObject }.getOrDefault(JsonObject(emptyMap()))
+        return runCatching { json.parseToJsonElement(raw).asObjectOrNull() }.getOrNull() ?: JsonObject(emptyMap())
     }
 
     private fun extractEmbeddedJsonObject(content: String): JsonObject? {
         if (content.isBlank()) return null
         val trimmed = content.trim()
-        val candidate = when {
-            trimmed.startsWith("{") && trimmed.endsWith("}") -> trimmed
-            trimmed.contains("```") -> {
-                val start = trimmed.indexOf('{')
-                val end = trimmed.lastIndexOf('}')
-                if (start in 0 until end) trimmed.substring(start, end + 1) else return null
+        val start = trimmed.indexOf('{')
+        val end = trimmed.lastIndexOf('}')
+        if (start !in 0 until end) return null
+        val candidate = trimmed.substring(start, end + 1)
+        runCatching { json.parseToJsonElement(candidate).asObjectOrNull() }.getOrNull()?.let { return it }
+
+        // Fallback scan for a balanced JSON object surrounded by prose braces.
+        var openIdx = start
+        while (openIdx in 0 until end) {
+            var depth = 0
+            var inString = false
+            var escaped = false
+            for (i in openIdx..end) {
+                val ch = trimmed[i]
+                if (inString) {
+                    if (escaped) {
+                        escaped = false
+                    } else if (ch == '\\') {
+                        escaped = true
+                    } else if (ch == '"') {
+                        inString = false
+                    }
+                } else {
+                    when (ch) {
+                        '"' -> inString = true
+                        '{' -> depth++
+                        '}' -> {
+                            depth--
+                            if (depth == 0) {
+                                val sub = trimmed.substring(openIdx, i + 1)
+                                runCatching { json.parseToJsonElement(sub).asObjectOrNull() }
+                                    .getOrNull()
+                                    ?.let { return it }
+                                break
+                            }
+                        }
+                    }
+                }
             }
-            else -> return null
+            openIdx = trimmed.indexOf('{', openIdx + 1)
         }
-        return runCatching { json.parseToJsonElement(candidate).jsonObject }.getOrNull()
+        return null
     }
 
     private fun buildActionFromTool(
@@ -545,13 +688,13 @@ class OpenCodeGoClient(
         snapshot: ScreenSnapshot,
     ): UiAction {
         val name = rawName.trim().lowercase(Locale.ROOT)
-        val reason = args["reason"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val reason = args["reason"].asStringOrNull()?.trim().orEmpty()
 
         return when (name) {
             "tap" -> {
-                val nodeId = args["node_id"]?.jsonPrimitive?.intOrNull
+                val nodeId = args["node_id"].asIntOrNull()
                 val matchedNode = nodeId?.let { id -> snapshot.nodes.firstOrNull { it.id == id } }
-                val argLabel = args["label"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val argLabel = args["label"].asStringOrNull()?.trim().orEmpty()
                 if (matchedNode != null) {
                     val resolvedLabel = argLabel.ifBlank { matchedNode.displayLabel }
                     UiAction.Tap(
@@ -562,25 +705,60 @@ class OpenCodeGoClient(
                         intentReason = reason.ifBlank { "Tap $resolvedLabel" },
                     )
                 } else {
-                    val normX = args["x"]?.jsonPrimitive?.intOrNull ?: 500
-                    val normY = args["y"]?.jsonPrimitive?.intOrNull ?: 500
-                    val px = denormalizeCoord(normX, snapshot.screenWidth)
-                    val py = denormalizeCoord(normY, snapshot.screenHeight)
-                    UiAction.Tap(
-                        x = px,
-                        y = py,
-                        nodeId = nodeId,
-                        label = argLabel,
-                        intentReason = reason.ifBlank { if (argLabel.isNotBlank()) "Tap $argLabel" else "Tap target" },
+                    val normX = args["x"].asIntOrNull()
+                    val normY = args["y"].asIntOrNull()
+                    if (normX == null || normY == null) {
+                        UiAction.SpeakOnly("Could not pinpoint target coordinates.")
+                    } else {
+                        val px = denormalizeCoord(normX, snapshot.screenWidth)
+                        val py = denormalizeCoord(normY, snapshot.screenHeight)
+                        UiAction.Tap(
+                            x = px,
+                            y = py,
+                            nodeId = nodeId,
+                            label = argLabel,
+                            intentReason = reason.ifBlank { if (argLabel.isNotBlank()) "Tap $argLabel" else "Tap target" },
+                        )
+                    }
+                }
+            }
+
+            "long_press" -> {
+                val nodeId = args["node_id"].asIntOrNull()
+                val matchedNode = nodeId?.let { id -> snapshot.nodes.firstOrNull { it.id == id } }
+                val durationMs = (args["duration_ms"].asDoubleOrNull()?.roundToLong() ?: 650L)
+                    .coerceIn(350L, 2000L)
+                if (matchedNode != null) {
+                    val resolvedLabel = matchedNode.displayLabel
+                    UiAction.LongPress(
+                        x = matchedNode.bounds.centerX,
+                        y = matchedNode.bounds.centerY,
+                        durationMs = durationMs,
+                        intentReason = reason.ifBlank { "Long press $resolvedLabel" },
                     )
+                } else {
+                    val normX = args["x"].asIntOrNull()
+                    val normY = args["y"].asIntOrNull()
+                    if (normX == null || normY == null) {
+                        UiAction.SpeakOnly("Could not pinpoint target coordinates.")
+                    } else {
+                        val px = denormalizeCoord(normX, snapshot.screenWidth)
+                        val py = denormalizeCoord(normY, snapshot.screenHeight)
+                        UiAction.LongPress(
+                            x = px,
+                            y = py,
+                            durationMs = durationMs,
+                            intentReason = reason.ifBlank { "Long press target" },
+                        )
+                    }
                 }
             }
 
             "scroll" -> {
-                val dirStr = args["direction"]?.jsonPrimitive?.contentOrNull?.trim()?.uppercase(Locale.ROOT)
+                val dirStr = args["direction"].asStringOrNull()?.trim()?.uppercase(Locale.ROOT)
                 val direction = runCatching { ScrollDirection.valueOf(dirStr ?: "DOWN") }
                     .getOrDefault(ScrollDirection.DOWN)
-                val fraction = (args["amount_fraction"]?.jsonPrimitive?.floatOrNull ?: 0.55f)
+                val fraction = (args["amount_fraction"].asFloatOrNull() ?: 0.55f)
                     .coerceIn(0.15f, 0.90f)
                 UiAction.Scroll(
                     direction = direction,
@@ -590,9 +768,9 @@ class OpenCodeGoClient(
             }
 
             "type_text" -> {
-                val text = args["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                val submit = args["submit"]?.jsonPrimitive?.booleanOrNull ?: false
-                val targetNodeId = args["target_node_id"]?.jsonPrimitive?.intOrNull
+                val text = args["text"].asStringOrNull().orEmpty()
+                val submit = args["submit"].asBooleanOrNull() ?: false
+                val targetNodeId = args["target_node_id"].asIntOrNull()
                 UiAction.TypeText(
                     text = text,
                     submit = submit,
@@ -602,8 +780,8 @@ class OpenCodeGoClient(
             }
 
             "open_app" -> {
-                val appName = args["app_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifBlank { "App" }
-                val deepLink = args["deep_link_uri"]?.jsonPrimitive?.contentOrNull?.trim()?.ifBlank { null }
+                val appName = args["app_name"].asStringOrNull()?.trim().orEmpty().ifBlank { "App" }
+                val deepLink = args["deep_link_uri"].asStringOrNull()?.trim()?.ifBlank { null }
                 UiAction.OpenApp(
                     appName = appName,
                     deepLinkUri = deepLink,
@@ -615,19 +793,54 @@ class OpenCodeGoClient(
 
             "go_home" -> UiAction.GoHome(intentReason = reason.ifBlank { "Go to Home screen" })
 
+            "wait" -> {
+                val seconds = args["seconds"].asDoubleOrNull()
+                val explicitMs = args["duration_ms"].asDoubleOrNull()?.roundToLong()
+                val rawMs = when {
+                    seconds != null -> (seconds * 1000.0).roundToLong()
+                    explicitMs != null -> explicitMs
+                    else -> 1000L
+                }
+                val clampedMs = rawMs.coerceIn(300L, 4000L)
+                UiAction.Wait(
+                    durationMs = clampedMs,
+                    intentReason = reason.ifBlank { "Wait for screen to settle" },
+                )
+            }
+
+            "ask_user" -> {
+                val question = args["question"].asStringOrNull()?.trim()
+                    ?.ifBlank { reason.ifBlank { "Could you clarify what you would like me to do?" } }
+                    ?: reason.ifBlank { "Could you clarify what you would like me to do?" }
+                UiAction.AskUser(
+                    question = question,
+                    intentReason = question,
+                )
+            }
+
+            "finish_task" -> {
+                val summary = args["summary"].asStringOrNull()?.trim()
+                    ?.ifBlank { reason.ifBlank { "Task completed." } }
+                    ?: reason.ifBlank { "Task completed." }
+                UiAction.FinishTask(
+                    summary = summary,
+                    intentReason = summary,
+                )
+            }
+
             "guide_highlight" -> {
-                val nodeId = args["node_id"]?.jsonPrimitive?.intOrNull
+                val nodeId = args["node_id"].asIntOrNull()
                 val matchedNode = nodeId?.let { id -> snapshot.nodes.firstOrNull { it.id == id } }
                 val bounds = matchedNode?.bounds ?: UiRect(
-                    left = denormalizeCoord(args["left"]?.jsonPrimitive?.intOrNull ?: 250, snapshot.screenWidth),
-                    top = denormalizeCoord(args["top"]?.jsonPrimitive?.intOrNull ?: 350, snapshot.screenHeight),
-                    right = denormalizeCoord(args["right"]?.jsonPrimitive?.intOrNull ?: 750, snapshot.screenWidth),
-                    bottom = denormalizeCoord(args["bottom"]?.jsonPrimitive?.intOrNull ?: 500, snapshot.screenHeight),
+                    left = denormalizeCoord(args["left"].asIntOrNull() ?: 250, snapshot.screenWidth),
+                    top = denormalizeCoord(args["top"].asIntOrNull() ?: 350, snapshot.screenHeight),
+                    right = denormalizeCoord(args["right"].asIntOrNull() ?: 750, snapshot.screenWidth),
+                    bottom = denormalizeCoord(args["bottom"].asIntOrNull() ?: 500, snapshot.screenHeight),
                 )
-                val label = args["label"]?.jsonPrimitive?.contentOrNull?.trim()
+                val label = args["label"].asStringOrNull()?.trim()
                     ?.ifBlank { matchedNode?.displayLabel?.let { "Tap $it" } ?: "Tap here" }
                     ?: "Tap here"
-                val spokenHint = args["spoken_hint"]?.jsonPrimitive?.contentOrNull?.trim()
+                val spokenHint = args["spoken_hint"].asStringOrNull()?.trim()
                     ?.ifBlank { label }
                     ?: label
                 UiAction.GuideHighlight(
@@ -639,7 +852,7 @@ class OpenCodeGoClient(
             }
 
             "speak_only" -> {
-                val msg = args["message"]?.jsonPrimitive?.contentOrNull?.trim()
+                val msg = args["message"].asStringOrNull()?.trim()
                     ?.ifBlank { "Done." }
                     ?: "Done."
                 UiAction.SpeakOnly(message = msg)
@@ -651,6 +864,20 @@ class OpenCodeGoClient(
         }
     }
 
+    private fun JsonElement?.asObjectOrNull(): JsonObject? = this as? JsonObject
+
+    private fun JsonElement?.asArrayOrNull(): JsonArray? = this as? JsonArray
+
+    private fun JsonElement?.asStringOrNull(): String? = (this as? JsonPrimitive)?.contentOrNull
+
+    private fun JsonElement?.asIntOrNull(): Int? = (this as? JsonPrimitive)?.intOrNull
+
+    private fun JsonElement?.asDoubleOrNull(): Double? = (this as? JsonPrimitive)?.doubleOrNull
+
+    private fun JsonElement?.asFloatOrNull(): Float? = (this as? JsonPrimitive)?.floatOrNull
+
+    private fun JsonElement?.asBooleanOrNull(): Boolean? = (this as? JsonPrimitive)?.booleanOrNull
+
     private fun denormalizeCoord(normalized: Int, dimension: Int): Int {
         if (dimension <= 0) return 0
         val clamped = normalized.coerceIn(0, 999)
@@ -659,8 +886,8 @@ class OpenCodeGoClient(
 
     private fun estimateCostUsd(usage: JsonObject?): Double {
         if (usage == null) return DEFAULT_ESTIMATED_CALL_COST_USD
-        val promptTokens = usage["prompt_tokens"]?.jsonPrimitive?.doubleOrNull ?: 0.0
-        val completionTokens = usage["completion_tokens"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+        val promptTokens = usage["prompt_tokens"].asDoubleOrNull() ?: 0.0
+        val completionTokens = usage["completion_tokens"].asDoubleOrNull() ?: 0.0
         if (promptTokens <= 0.0 && completionTokens <= 0.0) return DEFAULT_ESTIMATED_CALL_COST_USD
         return (promptTokens / 1_000_000.0) * INPUT_USD_PER_MILLION +
             (completionTokens / 1_000_000.0) * OUTPUT_USD_PER_MILLION
@@ -694,6 +921,13 @@ class OpenCodeGoClient(
         private const val INPUT_USD_PER_MILLION = 0.50
         private const val OUTPUT_USD_PER_MILLION = 1.50
         private const val DEFAULT_ESTIMATED_CALL_COST_USD = 0.0008
+
+        private val DEFAULT_LOW_REASONING_MODELS = setOf(
+            OpenCodeGoModels.DEFAULT_VISION_MODEL,
+            OpenCodeGoModels.GPT_VISION_MODEL,
+            OpenCodeGoModels.QWEN_VISION_MODEL,
+            OpenCodeGoModels.AUDIO_STT_FALLBACK_MODEL,
+        )
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(12, TimeUnit.SECONDS)

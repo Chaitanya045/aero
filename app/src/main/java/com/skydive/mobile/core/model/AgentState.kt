@@ -8,9 +8,22 @@ enum class ExecutionMode {
 
 sealed interface AgentState {
     data object Idle : AgentState
-    data class Listening(val caption: String = "Listening...") : AgentState
-    data class Thinking(val caption: String, val routeLabel: String) : AgentState
-    data class Acting(val caption: String, val stepIndex: Int, val generation: Long) : AgentState
+    data class Listening(
+        val caption: String = "Listening...",
+        val isMicActive: Boolean = false,
+    ) : AgentState
+    data class Thinking(
+        val caption: String,
+        val routeLabel: String,
+        val stepIndex: Int = 1,
+        val maxSteps: Int = 1,
+    ) : AgentState
+    data class Acting(
+        val caption: String,
+        val stepIndex: Int,
+        val generation: Long,
+        val maxSteps: Int = 1,
+    ) : AgentState
     data class Guiding(val label: String, val targetBounds: UiRect, val caption: String) : AgentState
     data class AwaitingConfirm(val request: ConfirmRequest) : AgentState
     data class SecurePaused(val packageName: String, val reason: String) : AgentState
@@ -40,6 +53,10 @@ data class SessionSnapshot(
     val state: AgentState = AgentState.Idle,
     val mode: ExecutionMode = ExecutionMode.ACT,
     val activeModelId: String = OpenCodeGoModels.DEFAULT_VISION_MODEL,
+    val activeSttLabel: String = "Cloud Voice AI",
+    val activeGoal: String? = null,
+    val currentStepIndex: Int = 0,
+    val maxSteps: Int = 0,
     val steps: List<StepLogEntry> = emptyList(),
     val lastMetrics: SixClockMetrics? = null,
     val estimatedHourlyCostUsd: Double = 0.0,

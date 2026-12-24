@@ -27,6 +27,12 @@ data class UiNode(
         }
 }
 
+data class ScreenFingerprint(
+    val packageName: String,
+    val nodeDigest: Long,
+    val frameHash: Long?,
+)
+
 data class ScreenSnapshot(
     val generation: Long,
     val timestampMs: Long,
@@ -36,9 +42,33 @@ data class ScreenSnapshot(
     val nodes: List<UiNode>,
     val jpegBytes: ByteArray? = null,
     val meanLuma: Double? = null,
+    val frameHash: Long? = null,
     val isSecureScreen: Boolean = false,
     val overlayExclusionBounds: List<UiRect> = emptyList(),
 ) {
+    fun fingerprint(): ScreenFingerprint {
+        var h = -3750763034362895579L // FNV-1a 64-bit offset basis
+        fun mix(value: Long) {
+            h = (h xor value) * 1099511628211L
+        }
+        fun mixStr(s: String) {
+            for (ch in s) mix(ch.code.toLong())
+        }
+        mixStr(packageName)
+        nodes.take(48).forEach { n ->
+            mixStr(n.displayLabel.take(40))
+            mix((n.bounds.centerX / 16).toLong())
+            mix((n.bounds.centerY / 16).toLong())
+            mix(if (n.checked) 1L else 0L)
+            mix(if (n.clickable) 2L else 0L)
+        }
+        return ScreenFingerprint(
+            packageName = packageName,
+            nodeDigest = h,
+            frameHash = frameHash,
+        )
+    }
+
     fun toCompactTreePrompt(maxNodes: Int = 48): String = buildString {
         append("Package: ").append(packageName)
             .append(" (").append(screenWidth).append('x').append(screenHeight).append(")\n")

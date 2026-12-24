@@ -164,4 +164,125 @@ class SafetyGateTest {
         assertFalse(gate.validateApprovalScope(approvedTap, typeText))
         assertFalse(gate.validateApprovalScope(approvedTap, differentTargetTap))
     }
+
+    @Test
+    fun allowsNonMutatingAutonomousLoopActionsInActAndGuideModes() {
+        val snap = baseSnapshot()
+        val nonMutatingActions = listOf(
+            UiAction.FinishTask("Completed dark mode toggle"),
+            UiAction.Wait(1000L, "Waiting for feed"),
+            UiAction.AskUser("Which contact should I message?"),
+        )
+
+        for (action in nonMutatingActions) {
+            assertEquals(SafetyDecision.Allow, gate.evaluate(action, snap, ExecutionMode.ACT))
+            assertEquals(SafetyDecision.Allow, gate.evaluate(action, snap, ExecutionMode.GUIDE))
+        }
+
+        assertTrue(
+            gate.validateApprovalScope(
+                UiAction.FinishTask("Done"),
+                UiAction.FinishTask("Done"),
+            ),
+        )
+        assertFalse(
+            gate.validateApprovalScope(
+                UiAction.FinishTask("Done"),
+                UiAction.FinishTask("Different"),
+            ),
+        )
+        assertTrue(
+            gate.validateApprovalScope(
+                UiAction.Wait(1000L),
+                UiAction.Wait(1000L),
+            ),
+        )
+        assertTrue(
+            gate.validateApprovalScope(
+                UiAction.AskUser("Confirm recipient?"),
+                UiAction.AskUser("Confirm recipient?"),
+            ),
+        )
+    }
+
+    @Test
+    fun skipsIrreversibleConfirmForNonSubmittingTypeText() {
+        val snap = baseSnapshot()
+        val decision = gate.evaluate(
+            action = UiAction.TypeText(text = "order pizza", submit = false),
+            snapshot = snap,
+            mode = ExecutionMode.ACT,
+            userCommand = "order pizza",
+        )
+        assertEquals(SafetyDecision.Allow, decision)
+
+        val submitDecision = gate.evaluate(
+            action = UiAction.TypeText(text = "send $50", submit = true),
+            snapshot = snap,
+            mode = ExecutionMode.ACT,
+            userCommand = "send $50",
+        )
+        assertTrue(submitDecision is SafetyDecision.RequireConfirm)
+    }
+
+    @Test
+    fun genericContinueButtonUnderPaymentCommandStillRequiresConfirmation() {
+        val snap = baseSnapshot(
+            nodes = listOf(
+                UiNode(id = 4, text = "Continue", bounds = UiRect(100, 1200, 900, 1340), clickable = true),
+            ),
+        )
+        val decision = gate.evaluate(
+            action = UiAction.Tap(500, 1270, nodeId = 4, label = "Continue", intentReason = "Tap Continue"),
+            snapshot = snap,
+            mode = ExecutionMode.ACT,
+            userCommand = "Pay $50",
+        )
+        assertTrue(decision is SafetyDecision.RequireConfirm)
+
+        // Benign command tapping Continue does not trigger confirmation.
+        val safeDecision = gate.evaluate(
+            action = UiAction.Tap(500, 1270, nodeId = 4, label = "Continue", intentReason = "Tap Continue"),
+            snapshot = snap,
+            mode = ExecutionMode.ACT,
+            userCommand = "open next page",
+        )
+        assertEquals(SafetyDecision.Allow, safeDecision)
+    }
+
+    @Test
+    fun allowsSafeDeepLinkSchemesAndRequiresConfirmForSensitiveSchemes() {
+        val snap = baseSnapshot()
+
+        val safeSchemes = listOf(
+            "https://www.youtube.com/results?search_query=lo-fi+beats",
+            "http://example.com",
+            "geo:0,0?q=coffee",
+            "android.settings.WIFI_SETTINGS",
+        )
+        for (uri in safeSchemes) {
+            val decision = gate.evaluate(
+                action = UiAction.OpenApp(appName = "App", deepLinkUri = uri),
+                snapshot = snap,
+                mode = ExecutionMode.ACT,
+            )
+            assertEquals("Expected Allow for safe scheme $uri", SafetyDecision.Allow, decision)
+        }
+
+        val sensitiveSchemes = listOf(
+            "upi://pay?pa=merchant@upi&am=50",
+            "tel:+15551234567",
+            "sms:+15551234567",
+            "mailto:alex@example.com",
+            "intent:#Intent;action=android.intent.action.CALL;end",
+        )
+        for (uri in sensitiveSchemes) {
+            val decision = gate.evaluate(
+                action = UiAction.OpenApp(appName = "App", deepLinkUri = uri),
+                snapshot = snap,
+                mode = ExecutionMode.ACT,
+            )
+            assertTrue("Expected RequireConfirm for sensitive scheme $uri", decision is SafetyDecision.RequireConfirm)
+        }
+    }
 }

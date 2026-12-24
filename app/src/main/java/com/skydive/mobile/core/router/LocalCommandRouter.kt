@@ -24,7 +24,17 @@ class LocalCommandRouter {
     private var lastScrollDirection: ScrollDirection = ScrollDirection.DOWN
 
     fun route(rawCommand: String, snapshot: ScreenSnapshot): LocalRouteMatch? {
-        val cleaned = rawCommand.trim().replace(WHITESPACE_REGEX, " ")
+        val baseCleaned = rawCommand
+            .trim()
+            .replace(WHITESPACE_REGEX, " ")
+            .replace(TRAILING_PUNCTUATION_REGEX, "")
+            .trim()
+        if (baseCleaned.isEmpty()) return null
+        val cleaned = if (!baseCleaned.lowercase(Locale.ROOT).startsWith("type ")) {
+            baseCleaned.replace(TRAILING_POLITE_REGEX, "").trim()
+        } else {
+            baseCleaned
+        }
         if (cleaned.isEmpty()) return null
         val lower = cleaned.lowercase(Locale.ROOT)
 
@@ -34,6 +44,12 @@ class LocalCommandRouter {
                 action = UiAction.Stop(reason = "User requested stop"),
                 routeLabel = "LOCAL_STOP",
             )
+        }
+
+        // Compound / multi-step / transactional commands MUST bypass Tier-0 single-shot routing
+        // and enter the autonomous multi-step cloud loop.
+        if (hasConjunctionOrCurrency(lower)) {
+            return null
         }
 
         // 2. Navigation shortcuts.
@@ -59,10 +75,14 @@ class LocalCommandRouter {
         // 5. Guide highlight shortcut ("show me <label>", "where is <label>", "guide <label>").
         routeGuide(cleaned, lower, snapshot)?.let { return it }
 
-        // 6. Direct tap against visible accessibility tree nodes.
+        // 6. Simple single-step toggle ("toggle <label>", "turn off <label>", "turn on <label>")
+        // ONLY when a matching checkable/clickable node is visible right now.
+        routeToggle(cleaned, lower, snapshot)?.let { return it }
+
+        // 7. Direct tap against visible accessibility tree nodes.
         routeTap(cleaned, lower, snapshot)?.let { return it }
 
-        // 7. Direct text typing ("type <text>").
+        // 8. Direct text typing ("type <text>").
         routeType(cleaned, lower)?.let { return it }
 
         // Everything else (including multi-step financial/messaging commands) escalates to cloud.
@@ -82,16 +102,21 @@ class LocalCommandRouter {
             )
         }
 
+        if (isComplexMultiStep(lower)) return null
+
         val isLittle = lower.contains("little") || lower.contains("bit") || lower.contains("slightly")
         val fraction = if (isLittle) 0.35f else 0.55f
 
-        val direction = when {
-            lower.startsWith("scroll down") || lower == "page down" -> ScrollDirection.DOWN
-            lower.startsWith("scroll up") || lower == "page up" -> ScrollDirection.UP
-            lower.startsWith("scroll left") -> ScrollDirection.LEFT
-            lower.startsWith("scroll right") -> ScrollDirection.RIGHT
-            else -> null
-        } ?: return null
+        val (direction, tail) = when {
+            lower == "page down" -> ScrollDirection.DOWN to ""
+            lower == "page up" -> ScrollDirection.UP to ""
+            lower.startsWith("scroll down") -> ScrollDirection.DOWN to lower.removePrefix("scroll down").trim()
+            lower.startsWith("scroll up") -> ScrollDirection.UP to lower.removePrefix("scroll up").trim()
+            lower.startsWith("scroll left") -> ScrollDirection.LEFT to lower.removePrefix("scroll left").trim()
+            lower.startsWith("scroll right") -> ScrollDirection.RIGHT to lower.removePrefix("scroll right").trim()
+            else -> return null
+        }
+        if (tail !in ALLOWED_SCROLL_TAILS) return null
 
         lastScrollDirection = direction
         return LocalRouteMatch(
@@ -178,6 +203,34 @@ class LocalCommandRouter {
         )
     }
 
+    private fun routeToggle(cleaned: String, lower: String, snapshot: ScreenSnapshot): LocalRouteMatch? {
+        val prefix = TOGGLE_PREFIXES.firstOrNull { lower.startsWith(it) } ?: return null
+        val rawTarget = cleaned.substring(prefix.length).trim()
+        if (rawTarget.isEmpty() || isComplexMultiStep(rawTarget.lowercase(Locale.ROOT))) return null
+
+        val target = stripArticles(rawTarget)
+        if (target.isEmpty()) return null
+
+        val matched = findBestNode(target, snapshot.nodes, requireInteractive = true) ?: return null
+        val label = matched.displayLabel.ifBlank { "node ${matched.id}" }
+        val verb = when (prefix) {
+            "turn off " -> "Turn off"
+            "turn on " -> "Turn on"
+            else -> "Toggle"
+        }
+        return LocalRouteMatch(
+            action = UiAction.Tap(
+                x = matched.bounds.centerX,
+                y = matched.bounds.centerY,
+                nodeId = matched.id,
+                label = label,
+                intentReason = "$verb $label",
+            ),
+            routeLabel = "LOCAL_TOGGLE",
+            matchedNodeBounds = matched.bounds,
+        )
+    }
+
     private fun routeTap(cleaned: String, lower: String, snapshot: ScreenSnapshot): LocalRouteMatch? {
         val prefix = TAP_PREFIXES.firstOrNull { lower.startsWith(it) } ?: return null
         val rawTarget = cleaned.substring(prefix.length).trim()
@@ -211,7 +264,7 @@ class LocalCommandRouter {
     private fun routeType(cleaned: String, lower: String): LocalRouteMatch? {
         if (!lower.startsWith("type ")) return null
         val text = cleaned.substring("type ".length).trim()
-        if (text.isEmpty()) return null
+        if (text.isEmpty() || isComplexMultiStep(text.lowercase(Locale.ROOT))) return null
         return LocalRouteMatch(
             action = UiAction.TypeText(
                 text = text,
@@ -284,14 +337,26 @@ class LocalCommandRouter {
         return result
     }
 
+    private fun hasConjunctionOrCurrency(lowerText: String): Boolean {
+        if (CURRENCY_SYMBOLS.any { lowerText.contains(it) }) return true
+        if (CONJUNCTION_MARKERS.any { lowerText.contains(it) }) return true
+        if (!lowerText.startsWith("type ") && COMMA_CLAUSE_REGEX.containsMatchIn(lowerText)) return true
+        return false
+    }
+
     private fun isComplexMultiStep(lowerText: String): Boolean {
-        if (lowerText.contains("$") || lowerText.contains("€") || lowerText.contains("£")) return true
-        if (lowerText.contains(" and ") || lowerText.contains(" then ")) return true
+        if (hasConjunctionOrCurrency(lowerText)) return true
+        if (CHAINED_VERB_MARKERS.any { lowerText.contains(it) }) return true
         return false
     }
 
     companion object {
         private val WHITESPACE_REGEX = Regex("\\s+")
+        private val TRAILING_PUNCTUATION_REGEX = Regex("[.!?]+$")
+        private val TRAILING_POLITE_REGEX = Regex("(?:,\\s*|\\s+)please$", RegexOption.IGNORE_CASE)
+        private val COMMA_CLAUSE_REGEX = Regex(
+            ",\\s*(?:open|launch|tap|click|press|scroll|turn|toggle|search|find|play|send|message|type|go|show|pay|delete|remove|close)\\b",
+        )
         private val TOKEN_SPLIT_REGEX = Regex("[^a-z0-9]+")
 
         private val STOP_COMMANDS = setOf(
@@ -328,8 +393,32 @@ class LocalCommandRouter {
 
         private val OPEN_PREFIXES = listOf("open ", "launch ")
         private val GUIDE_PREFIXES = listOf("show me ", "where is ", "guide me to ", "guide ")
+        private val TOGGLE_PREFIXES = listOf("toggle ", "turn off ", "turn on ")
         private val TAP_PREFIXES = listOf("tap ", "click ", "press ")
         private val MAPS_PREFIXES = listOf("google maps", "maps")
+
+        private val CURRENCY_SYMBOLS = listOf("$", "€", "£", "₹")
+        private val CONJUNCTION_MARKERS = listOf(" and ", " then ", " after ", " & ", "; ")
+        private val CHAINED_VERB_MARKERS = listOf(
+            " search ",
+            " find ",
+            " play ",
+            " send ",
+            " message ",
+            " turn off ",
+            " turn on ",
+            " toggle ",
+        )
+        private val ALLOWED_SCROLL_TAILS = setOf(
+            "",
+            "a little",
+            "a bit",
+            "slightly",
+            "more",
+            "a little bit",
+            "a little more",
+            "a bit more",
+        )
 
         private val SETTINGS_INTENTS = mapOf(
             "settings" to ("Settings" to "android.settings.SETTINGS"),

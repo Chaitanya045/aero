@@ -80,15 +80,49 @@ class SafetyGate {
             )
         }
 
-        // Non-mutating or pure navigation actions do not require confirmation.
+        // 3b. Deep-link scheme guard: allow safe web/geo/settings intents freely; confirm others (tel, sms, upi, mailto, intent).
+        if (action is UiAction.OpenApp && !action.deepLinkUri.isNullOrBlank()) {
+            val uri = action.deepLinkUri.trim()
+            if (!isSafeDeepLink(uri)) {
+                val category = detectIrreversibleCategory("$uri ${action.appName} ${action.intentReason} $userCommand")
+                    ?: IrreversibleCategory.SEND_OR_PUBLISH
+                return SafetyDecision.RequireConfirm(
+                    buildDeepLinkConfirmRequest(
+                        action = action,
+                        snapshot = snapshot,
+                        uri = uri,
+                        category = category,
+                    ),
+                )
+            }
+            return SafetyDecision.Allow
+        }
+
+        // Non-mutating or pure navigation actions (and non-submitting TypeText) do not require confirmation.
         if (!requiresIrreversibleCheck(action)) {
             return SafetyDecision.Allow
         }
 
         // 4. Irreversible Action Confirmation (plain English, zero dev jargon).
+        // Evaluate the concrete atomic target (label, node, reason, text); fall back to full
+        // multi-step userCommand when the target is unlabeled, a generic confirmation button, or submits a form,
+        // so intermediate navigation taps (e.g. tapping an app icon) don't false-trigger confirm while
+        // generic confirm buttons ("Continue", "OK", "Done") under "Pay $50" still trigger confirmation.
         val matchedNode = resolveTargetNode(action, snapshot)
+        val hasConcreteTarget = when (action) {
+            is UiAction.Tap -> {
+                val effectiveLabel = action.label.ifBlank { matchedNode?.displayLabel.orEmpty() }
+                action.label.isNotBlank() && !isGenericConfirmLabel(effectiveLabel)
+            }
+            is UiAction.LongPress -> matchedNode != null
+            is UiAction.TypeText -> !action.submit
+            is UiAction.Swipe -> matchedNode != null
+            else -> false
+        }
         val combinedContext = buildString {
-            append(userCommand).append(' ')
+            if (!hasConcreteTarget) {
+                append(userCommand).append(' ')
+            }
             append(action.intentReason).append(' ')
             when (action) {
                 is UiAction.Tap -> append(action.label).append(' ')
@@ -168,6 +202,18 @@ class SafetyGate {
                 val other = actualAction as UiAction.SpeakOnly
                 approvedAction.message == other.message
             }
+            is UiAction.Wait -> {
+                val other = actualAction as UiAction.Wait
+                approvedAction.durationMs == other.durationMs
+            }
+            is UiAction.AskUser -> {
+                val other = actualAction as UiAction.AskUser
+                approvedAction.question == other.question
+            }
+            is UiAction.FinishTask -> {
+                val other = actualAction as UiAction.FinishTask
+                approvedAction.summary == other.summary
+            }
             is UiAction.GoBack,
             is UiAction.GoHome,
             is UiAction.Stop,
@@ -203,6 +249,9 @@ class SafetyGate {
         is UiAction.GuideHighlight,
         is UiAction.SpeakOnly,
         is UiAction.Stop,
+        is UiAction.Wait,
+        is UiAction.AskUser,
+        is UiAction.FinishTask,
         -> false
         is UiAction.Tap,
         is UiAction.LongPress,
@@ -218,10 +267,59 @@ class SafetyGate {
     private fun requiresIrreversibleCheck(action: UiAction): Boolean = when (action) {
         is UiAction.Tap,
         is UiAction.LongPress,
-        is UiAction.TypeText,
         is UiAction.Swipe,
         -> true
+        is UiAction.TypeText -> action.submit
         else -> false
+    }
+
+    private fun isSafeDeepLink(rawUri: String): Boolean {
+        val lower = rawUri.trim().lowercase(Locale.ROOT)
+        return lower.startsWith("https://") ||
+            lower.startsWith("http://") ||
+            lower.startsWith("geo:") ||
+            lower.startsWith("android.settings.")
+    }
+
+    private fun isGenericConfirmLabel(label: String): Boolean {
+        val normalized = label.trim().trimEnd('.', '!', '?').trim().lowercase(Locale.ROOT)
+        return normalized.isEmpty() || normalized in GENERIC_CONFIRM_WORDS
+    }
+
+    private fun buildDeepLinkConfirmRequest(
+        action: UiAction.OpenApp,
+        snapshot: ScreenSnapshot,
+        uri: String,
+        category: IrreversibleCategory,
+    ): ConfirmRequest {
+        val lowerUri = uri.lowercase(Locale.ROOT)
+        val appLabel = action.appName.trim().ifBlank { formatAppLabel(snapshot.packageName) }
+        val isPayment = lowerUri.startsWith("upi:") || category == IrreversibleCategory.PAYMENT
+        val summaryTitle = when {
+            isPayment -> "Confirm payment or purchase"
+            lowerUri.startsWith("tel:") -> "Confirm phone call"
+            lowerUri.startsWith("sms:") || lowerUri.startsWith("mailto:") -> "Confirm before sending"
+            else -> "Confirm opening link"
+        }
+        val note = when {
+            isPayment -> "This link may initiate a payment or money transfer."
+            lowerUri.startsWith("tel:") -> "This will start a phone call."
+            lowerUri.startsWith("sms:") || lowerUri.startsWith("mailto:") -> "This will open a message or email action."
+            else -> "This will open an external app link."
+        }
+        return ConfirmRequest(
+            id = "confirm_${UUID.randomUUID().toString().replace("-", "").take(8)}",
+            appLabel = appLabel,
+            summaryTitle = summaryTitle,
+            fields = listOf(
+                "App" to appLabel,
+                "Action" to "Open link",
+                "Target" to uri.take(80),
+                "Note" to note,
+            ),
+            pendingAction = action,
+            requiresBiometric = true,
+        )
     }
 
     private fun resolveTargetNode(action: UiAction, snapshot: ScreenSnapshot): UiNode? = when (action) {
@@ -369,5 +467,22 @@ class SafetyGate {
         )
 
         private val GENERIC_PACKAGE_SEGMENTS = setOf("com", "org", "net", "io", "android", "apps", "app", "mobile")
+
+        private val GENERIC_CONFIRM_WORDS = setOf(
+            "ok",
+            "done",
+            "yes",
+            "continue",
+            "confirm",
+            "submit",
+            "next",
+            "send",
+            "pay",
+            "buy",
+            "delete",
+            "remove",
+            "transfer",
+            "proceed",
+        )
     }
 }
