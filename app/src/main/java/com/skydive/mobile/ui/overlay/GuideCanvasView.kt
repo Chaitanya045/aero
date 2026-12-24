@@ -21,9 +21,10 @@ import kotlin.math.sin
 
 /**
  * Full-screen pass-through overlay canvas rendering:
- * 1. Obsidian-harmonized triple-layer Ambient Edge Aura (1.5dp + 4dp + 10dp, 28dp radius).
+ * 1. Ultra-thin luxury triple-layer Ambient Edge Aura (hidden in Idle and hidden on MainActivity
+ *    when not actively executing so the obsidian home screen stays pure #000000).
  * 2. Hand-Drawn Guide Mode Highlight (animated dashed oval + curved arrow + obsidian callout pill).
- * 3. Dry-Run Preview Box (dashed cyan box + sharp obsidian "Dry-Run · 0 taps" badge).
+ * 3. Dry-Run Preview Box (dashed cyan box + sharp obsidian "DRY-RUN · 0 TAPS" badge).
  */
 class GuideCanvasView(context: Context) : View(context) {
 
@@ -41,6 +42,7 @@ class GuideCanvasView(context: Context) : View(context) {
     private val density = resources.displayMetrics.density
 
     private var currentState: AgentState = AgentState.Idle
+    private var suppressEdgeAura: Boolean = false
     private var guideAnnotation: GuideAnnotation? = null
     private var dryRunAnnotation: DryRunAnnotation? = null
 
@@ -120,8 +122,9 @@ class GuideCanvasView(context: Context) : View(context) {
         setWillNotDraw(false)
     }
 
-    fun setAgentState(state: AgentState) {
+    fun setAgentState(state: AgentState, suppressAura: Boolean = false) {
         currentState = state
+        suppressEdgeAura = suppressAura
         if (state is AgentState.Guiding) {
             guideAnnotation = GuideAnnotation(
                 bounds = state.targetBounds,
@@ -168,7 +171,8 @@ class GuideCanvasView(context: Context) : View(context) {
     }
 
     private fun shouldAnimate(): Boolean {
-        return currentState != AgentState.Idle || guideAnnotation != null || dryRunAnnotation != null
+        val hasAura = !suppressEdgeAura && auraColorFor(currentState) != null
+        return hasAura || guideAnnotation != null || dryRunAnnotation != null
     }
 
     private fun syncAnimatorState() {
@@ -205,38 +209,40 @@ class GuideCanvasView(context: Context) : View(context) {
         val ox = windowOrigin[0].toFloat()
         val oy = windowOrigin[1].toFloat()
 
-        drawAmbientEdgeAura(canvas)
+        if (!suppressEdgeAura) {
+            drawAmbientEdgeAura(canvas)
+        }
         guideAnnotation?.let { drawGuideHighlight(canvas, it, ox, oy) }
         dryRunAnnotation?.let { drawDryRunPreview(canvas, it, ox, oy) }
     }
 
     /**
-     * Refined triple-layer obsidian-harmonized edge aura (10dp + 4dp + 1.5dp, 28dp radius).
+     * Ultra-thin luxury triple-layer obsidian-harmonized edge aura (8dp + 3dp + 1.25dp, 30dp radius).
      */
     private fun drawAmbientEdgeAura(canvas: Canvas) {
         val baseColor = auraColorFor(currentState) ?: return
         val pulse = (0.5f + 0.5f * sin(animPhase * 2.0 * PI).toFloat())
-        val cornerRadius = dp(28f)
+        val cornerRadius = dp(30f)
 
-        val outerAlpha = (38 + (pulse * 34f)).toInt().coerceIn(0, 255)
-        val midAlpha = (82 + (pulse * 56f)).toInt().coerceIn(0, 255)
-        val innerAlpha = (165 + (pulse * 70f)).toInt().coerceIn(0, 255)
+        val outerAlpha = (30 + (pulse * 28f)).toInt().coerceIn(0, 255)
+        val midAlpha = (72 + (pulse * 48f)).toInt().coerceIn(0, 255)
+        val innerAlpha = (150 + (pulse * 64f)).toInt().coerceIn(0, 255)
 
-        val insetOuter = dp(5f)
+        val insetOuter = dp(4f)
         auraOuterPaint.color = withAlpha(baseColor, outerAlpha)
-        auraOuterPaint.strokeWidth = dp(10f)
+        auraOuterPaint.strokeWidth = dp(8f)
         auraRect.set(insetOuter, insetOuter, width - insetOuter, height - insetOuter)
         canvas.drawRoundRect(auraRect, cornerRadius, cornerRadius, auraOuterPaint)
 
-        val insetMid = dp(2.5f)
+        val insetMid = dp(2f)
         auraMidPaint.color = withAlpha(baseColor, midAlpha)
-        auraMidPaint.strokeWidth = dp(4f)
+        auraMidPaint.strokeWidth = dp(3f)
         auraRect.set(insetMid, insetMid, width - insetMid, height - insetMid)
         canvas.drawRoundRect(auraRect, cornerRadius, cornerRadius, auraMidPaint)
 
-        val insetInner = dp(1f)
+        val insetInner = dp(0.8f)
         auraInnerPaint.color = withAlpha(baseColor, innerAlpha)
-        auraInnerPaint.strokeWidth = dp(1.5f)
+        auraInnerPaint.strokeWidth = dp(1.25f)
         auraRect.set(insetInner, insetInner, width - insetInner, height - insetInner)
         canvas.drawRoundRect(auraRect, cornerRadius, cornerRadius, auraInnerPaint)
     }
@@ -396,7 +402,7 @@ class GuideCanvasView(context: Context) : View(context) {
 
     private fun auraColorFor(state: AgentState): Int? = when (state) {
         is AgentState.Idle -> null
-        is AgentState.Listening -> COLOR_LISTENING_CYAN
+        is AgentState.Listening -> if (state.isMicActive) COLOR_LISTENING_CYAN else null
         is AgentState.Thinking -> COLOR_THINKING_VIOLET
         is AgentState.Acting -> COLOR_ACTING_EMERALD
         is AgentState.Guiding -> COLOR_LISTENING_CYAN
@@ -414,7 +420,7 @@ class GuideCanvasView(context: Context) : View(context) {
 
     companion object {
         private val DRY_RUN_PREFIX_REGEX = Regex("^\\[DRY RUN]\\s*", RegexOption.IGNORE_CASE)
-        private val COLOR_OBSIDIAN_BADGE = Color.parseColor("#F2141416")
+        private val COLOR_OBSIDIAN_BADGE = Color.parseColor("#FA050507")
         private val COLOR_TEXT_PRIMARY = Color.parseColor("#FAFAFA")
         private val COLOR_TEXT_SECONDARY = Color.parseColor("#A1A1AA")
         private val COLOR_LISTENING_CYAN = Color.parseColor("#22D3EE")

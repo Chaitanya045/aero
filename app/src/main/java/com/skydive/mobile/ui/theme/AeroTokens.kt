@@ -12,32 +12,35 @@ import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 
 /**
- * Strict shadcn/ui × CRED NeoPOP dark luxury design tokens on an 8-point grid.
+ * Strict CRED Obsidian × Skydive dark luxury design tokens on an 8-point grid.
  */
 object AeroColors {
-    // Surfaces
-    val BgCanvas = Color(0xFF0D0D0D)
-    val BgSurface1 = Color(0xFF141416)
-    val BgSurface2 = Color(0xFF1C1C1F)
+    // Pitch-Black Obsidian Surfaces
+    val BgCanvas = Color(0xFF000000)
+    val BgSurface1 = Color(0xFF0E0E10)
+    val BgSurface2 = Color(0xFF161619)
     val BgInput = Color(0xFF0A0A0C)
+    val BgCommandPlinth = Color(0xFF111113)
 
     // Borders
-    val BorderSubtle = Color(0xFF27272A)
-    val BorderCrisp = Color(0xFF3F3F46)
+    val BorderSubtle = Color(0xFF222226)
+    val BorderCrisp = Color(0xFF323238)
+    val BorderCommand = Color(0xFF2C2C30)
     val BorderHighlight = Color(0x1AFFFFFF)
 
     // Ink
     val TextPrimary = Color(0xFFFAFAFA)
     val TextSecondary = Color(0xFFA1A1AA)
     val TextMuted = Color(0xFF71717A)
+    val TextSubtle = Color(0xFF52525B)
 
     // Primary & NeoPOP Plinth Edges
     val PrimaryFill = Color(0xFFFAFAFA)
-    val PrimaryOnFill = Color(0xFF0D0D0D)
+    val PrimaryOnFill = Color(0xFF000000)
     val PlinthEdgeRight = Color(0xFFA1A1AA)
     val PlinthEdgeBottom = Color(0xFF52525B)
-    val DarkPlinthRight = Color(0xFF27272A)
-    val DarkPlinthBottom = Color(0xFF000000)
+    val DarkPlinthRight = Color(0xFF26262A)
+    val DarkPlinthBottom = Color(0xFF18181B)
 
     // Semantic State Accents
     val AccentListening = Color(0xFF22D3EE)
@@ -83,12 +86,48 @@ object AeroRadius {
 }
 
 object AeroType {
+    val brandTrack = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Bold,
+        fontSize = 14.sp,
+        lineHeight = 18.sp,
+        letterSpacing = 0.24.em,
+        color = AeroColors.TextPrimary,
+    )
+
     val wordmark = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Bold,
         fontSize = 20.sp,
         lineHeight = 24.sp,
         letterSpacing = 0.18.em,
+        color = AeroColors.TextPrimary,
+    )
+
+    val heroDisplay = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Bold,
+        fontSize = 32.sp,
+        lineHeight = 38.sp,
+        letterSpacing = (-0.03).em,
+        color = AeroColors.TextPrimary,
+    )
+
+    val heroSub = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 32.sp,
+        lineHeight = 38.sp,
+        letterSpacing = (-0.03).em,
+        color = AeroColors.TextSubtle,
+    )
+
+    val heroCaption = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 22.sp,
+        lineHeight = 28.sp,
+        letterSpacing = (-0.02).em,
         color = AeroColors.TextPrimary,
     )
 

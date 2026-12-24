@@ -23,6 +23,7 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -40,15 +41,21 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
 /**
- * Obsidian × CRED NeoPOP TYPE_ACCESSIBILITY_OVERLAY manager (zero SYSTEM_ALERT_WINDOW needed).
+ * Top Dynamic Island TYPE_ACCESSIBILITY_OVERLAY manager (zero SYSTEM_ALERT_WINDOW needed).
  *
  * CRITICAL: Never adds FLAG_SECURE to overlay windows (avoids Android 16 MediaProjection blackout).
+ * Uses LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS on API 30+ for both windows so the Dynamic Island
+ * wraps the top front camera punch-hole seamlessly and never blocks the bottom of other apps.
  *
  * Manages 2 lightweight overlay windows:
- * - Window 1: Full-screen pass-through [GuideCanvasView] for ambient aura & highlights.
- * - Window 2: Compact interactive chrome switching cleanly between Idle Edge Handle,
- *   Active Centered Voice Orb Dock, Plain-English Confirmation Card, and Non-Blocking
- *   Secure Screen Banner.
+ * - Window 1: Full-screen pass-through [GuideCanvasView] for ambient edge aura & highlights.
+ * - Window 2: Top Dynamic Island switching cleanly between:
+ *   - NONE (hidden when MainActivity is foreground and not actively executing)
+ *   - IDLE_ISLAND (148dp × 34dp camera-cutout-safe pitch-black standby capsule over other apps)
+ *   - ACTIVE_ISLAND (smoothly expanded top island with camera clearance, 40dp Orb, live caption,
+ *     expandable Steps timeline drawer, and circular crimson Stop / Collapse action)
+ *   - CONFIRM_ISLAND (plain-English amber-bordered approval island expanding from top)
+ *   - SECURE_ISLAND (compact top privacy pause island for banking / FLAG_SECURE screens)
  */
 class SkydiveOverlayManager(
     private val onWakeListening: () -> Unit,
@@ -62,10 +69,10 @@ class SkydiveOverlayManager(
 
     private enum class ChromeMode {
         NONE,
-        IDLE_HANDLE,
-        ACTIVE_DOCK,
-        CONFIRM_CARD,
-        SECURE_BANNER,
+        IDLE_ISLAND,
+        ACTIVE_ISLAND,
+        CONFIRM_ISLAND,
+        SECURE_ISLAND,
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -80,10 +87,10 @@ class SkydiveOverlayManager(
     private var activeOrbContainer: View? = null
 
     private var currentMode: ChromeMode = ChromeMode.NONE
+    private var lastIdleWakeWordArmed: Boolean? = null
     private var lastSnapshot: SessionSnapshot = SessionSnapshot()
     private var lastMicRms: Float = 0f
     private var stepsDrawerExpanded: Boolean = false
-    private var handleOffsetY: Int = -1
 
     private var orbPulseAnimator: ObjectAnimator? = null
     private var attached: Boolean = false
@@ -108,14 +115,7 @@ class SkydiveOverlayManager(
                 PixelFormat.TRANSLUCENT,
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    layoutInDisplayCutoutMode =
-                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    @Suppress("DEPRECATION")
-                    layoutInDisplayCutoutMode =
-                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                }
+                applyCutoutAndInsetDefaults()
             }
 
             val container = FrameLayout(windowContext).apply {
@@ -126,24 +126,19 @@ class SkydiveOverlayManager(
                 }
             }
 
-            val initialY = if (handleOffsetY >= 0) {
-                handleOffsetY
-            } else {
-                (screenHeightPx(windowContext) * 0.42f).toInt()
-            }
-            handleOffsetY = initialY
-
             val interactiveParams = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT,
             ).apply {
-                gravity = Gravity.TOP or Gravity.END
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
                 x = 0
-                y = initialY
+                y = dp(windowContext, ISLAND_TOP_MARGIN_DP)
+                applyCutoutAndInsetDefaults()
             }
 
             runCatching {
@@ -154,6 +149,7 @@ class SkydiveOverlayManager(
                 chromeParams = interactiveParams
                 attached = true
                 currentMode = ChromeMode.NONE
+                lastIdleWakeWordArmed = null
                 renderSnapshotInternal(lastSnapshot)
             }.onFailure {
                 runCatching { wm.removeViewImmediate(canvas) }
@@ -189,6 +185,7 @@ class SkydiveOverlayManager(
         windowManager = null
         appContext = null
         currentMode = ChromeMode.NONE
+        lastIdleWakeWordArmed = null
         stepsDrawerExpanded = false
         attached = false
         interactiveBoundsRef.set(emptyList())
@@ -212,7 +209,7 @@ class SkydiveOverlayManager(
     }
 
     /**
-     * Smoothly pulses the active floating Voice Orb ring and scale from live mic RMS [0f..1f]
+     * Smoothly pulses the active Dynamic Island Orb ring and scale from live mic RMS [0f..1f]
      * while listening, without rebuilding the overlay window hierarchy.
      */
     fun updateMicLevel(rms: Float) {
@@ -222,7 +219,7 @@ class SkydiveOverlayManager(
             if (!attached || (lastSnapshot.state as? AgentState.Listening)?.isMicActive != true) return@runOnMain
             activeOrbView?.setMicLevel(clamped)
             activeOrbContainer?.let { orb ->
-                val targetScale = 1.0f + clamped * 0.12f
+                val targetScale = 1.0f + clamped * 0.10f
                 orb.animate()
                     .scaleX(targetScale)
                     .scaleY(targetScale)
@@ -258,26 +255,65 @@ class SkydiveOverlayManager(
         val params = chromeParams ?: return
         val wm = windowManager ?: return
 
-        guideCanvasView?.setAgentState(snapshot.state)
-
-        val targetMode = when (snapshot.state) {
-            is AgentState.Idle -> ChromeMode.IDLE_HANDLE
-            is AgentState.AwaitingConfirm -> if (MainActivity.isForeground) ChromeMode.NONE else ChromeMode.CONFIRM_CARD
-            is AgentState.SecurePaused -> ChromeMode.SECURE_BANNER
-            is AgentState.Listening,
+        val state = snapshot.state
+        val isActivelyRunning = when (state) {
+            is AgentState.Listening -> state.isMicActive
             is AgentState.Thinking,
             is AgentState.Acting,
             is AgentState.Guiding,
-            is AgentState.UserOverride,
-            -> ChromeMode.ACTIVE_DOCK
+            -> true
+            else -> false
         }
 
-        if (targetMode != ChromeMode.ACTIVE_DOCK) {
+        // Keep MainActivity pure obsidian when not actively executing.
+        guideCanvasView?.setAgentState(
+            state = state,
+            suppressAura = MainActivity.isForeground && !isActivelyRunning,
+        )
+
+        val targetMode = if (MainActivity.isForeground) {
+            when (state) {
+                is AgentState.Idle,
+                is AgentState.UserOverride,
+                is AgentState.AwaitingConfirm,
+                -> ChromeMode.NONE
+
+                is AgentState.Listening -> if (state.isMicActive) ChromeMode.ACTIVE_ISLAND else ChromeMode.NONE
+                is AgentState.SecurePaused -> ChromeMode.SECURE_ISLAND
+                is AgentState.Thinking,
+                is AgentState.Acting,
+                is AgentState.Guiding,
+                -> ChromeMode.ACTIVE_ISLAND
+            }
+        } else {
+            when (state) {
+                is AgentState.Idle -> ChromeMode.IDLE_ISLAND
+                is AgentState.AwaitingConfirm -> ChromeMode.CONFIRM_ISLAND
+                is AgentState.SecurePaused -> ChromeMode.SECURE_ISLAND
+                is AgentState.Listening,
+                is AgentState.Thinking,
+                is AgentState.Acting,
+                is AgentState.Guiding,
+                is AgentState.UserOverride,
+                -> ChromeMode.ACTIVE_ISLAND
+            }
+        }
+
+        if (targetMode != ChromeMode.ACTIVE_ISLAND) {
             stepsDrawerExpanded = false
         }
 
-        if ((currentMode == ChromeMode.IDLE_HANDLE && targetMode == ChromeMode.IDLE_HANDLE ||
-                currentMode == ChromeMode.SECURE_BANNER && targetMode == ChromeMode.SECURE_BANNER) &&
+        // Skip redundant rebuilds for static modes unless wake-word dot state changed.
+        if (currentMode == ChromeMode.IDLE_ISLAND &&
+            targetMode == ChromeMode.IDLE_ISLAND &&
+            lastIdleWakeWordArmed == snapshot.wakeWordEnabled &&
+            container.childCount > 0
+        ) {
+            container.post { refreshInteractiveBounds() }
+            return
+        }
+        if (currentMode == ChromeMode.SECURE_ISLAND &&
+            targetMode == ChromeMode.SECURE_ISLAND &&
             container.childCount > 0
         ) {
             container.post { refreshInteractiveBounds() }
@@ -288,50 +324,60 @@ class SkydiveOverlayManager(
             return
         }
 
+        val previousMode = currentMode
         stopOrbPulse()
         activeOrbContainer?.animate()?.cancel()
         activeOrbView = null
         activeOrbContainer = null
         container.removeAllViews()
 
+        val expandedWidth = (screenWidthPx(ctx) - dp(ctx, 24)).coerceAtMost(dp(ctx, 364))
+        var addedView: View? = null
+
         when (targetMode) {
-            ChromeMode.IDLE_HANDLE -> {
-                params.gravity = Gravity.TOP or Gravity.END
-                params.width = WindowManager.LayoutParams.WRAP_CONTENT
-                params.x = 0
-                params.y = handleOffsetY.coerceIn(
-                    dp(ctx, 72).coerceAtLeast(topOverlayOffsetY(ctx)),
-                    (screenHeightPx(ctx) - dp(ctx, 140)).coerceAtLeast(dp(ctx, 72)),
-                )
-                container.addView(buildIdleHandleView(ctx))
-            }
-
-            ChromeMode.ACTIVE_DOCK -> {
-                params.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                params.width = (screenWidthPx(ctx) - dp(ctx, 24)).coerceAtMost(dp(ctx, 360))
-                params.x = 0
-                params.y = bottomOverlayOffsetY(ctx)
-                container.addView(buildActiveDockView(ctx, snapshot))
-            }
-
-            ChromeMode.CONFIRM_CARD -> {
-                val request = (snapshot.state as AgentState.AwaitingConfirm).request
-                params.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                params.width = (screenWidthPx(ctx) - dp(ctx, 24)).coerceAtMost(dp(ctx, 360))
-                params.x = 0
-                params.y = bottomOverlayOffsetY(ctx)
-                container.addView(buildConfirmCardView(ctx, request))
-            }
-
-            ChromeMode.SECURE_BANNER -> {
+            ChromeMode.IDLE_ISLAND -> {
                 params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                params.width = WindowManager.LayoutParams.WRAP_CONTENT
+                params.width = dp(ctx, 148)
                 params.x = 0
-                params.y = topOverlayOffsetY(ctx)
-                container.addView(buildSecureBannerView(ctx))
+                params.y = dp(ctx, ISLAND_TOP_MARGIN_DP)
+                lastIdleWakeWordArmed = snapshot.wakeWordEnabled
+                addedView = buildIdleIslandView(ctx, snapshot.wakeWordEnabled)
+                container.addView(addedView)
+            }
+
+            ChromeMode.ACTIVE_ISLAND -> {
+                params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                params.width = expandedWidth
+                params.x = 0
+                params.y = dp(ctx, ISLAND_TOP_MARGIN_DP)
+                lastIdleWakeWordArmed = null
+                addedView = buildActiveIslandView(ctx, snapshot, expandedWidth)
+                container.addView(addedView)
+            }
+
+            ChromeMode.CONFIRM_ISLAND -> {
+                val request = (state as AgentState.AwaitingConfirm).request
+                params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                params.width = expandedWidth
+                params.x = 0
+                params.y = dp(ctx, ISLAND_TOP_MARGIN_DP)
+                lastIdleWakeWordArmed = null
+                addedView = buildConfirmIslandView(ctx, request)
+                container.addView(addedView)
+            }
+
+            ChromeMode.SECURE_ISLAND -> {
+                params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                params.width = (screenWidthPx(ctx) - dp(ctx, 24)).coerceAtMost(dp(ctx, 348))
+                params.x = 0
+                params.y = dp(ctx, ISLAND_TOP_MARGIN_DP)
+                lastIdleWakeWordArmed = null
+                addedView = buildSecureIslandView(ctx)
+                container.addView(addedView)
             }
 
             ChromeMode.NONE -> {
+                lastIdleWakeWordArmed = null
                 interactiveBoundsRef.set(emptyList())
             }
         }
@@ -339,227 +385,197 @@ class SkydiveOverlayManager(
         currentMode = targetMode
         runCatching { wm.updateViewLayout(container, params) }
         container.requestLayout()
+
+        // Smooth downward Dynamic Island morph when changing chrome modes.
+        if (addedView != null && previousMode != targetMode) {
+            addedView.pivotY = 0f
+            addedView.alpha = 0.72f
+            addedView.scaleY = 0.88f
+            addedView.animate()
+                .alpha(1f)
+                .scaleY(1f)
+                .setDuration(170L)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
+        }
+
         container.post { refreshInteractiveBounds() }
     }
 
     /**
-     * Window 2 Mode A: Sleek 24dp x 64dp obsidian right-bezel handle, draggable vertically.
+     * Compact Standby Dynamic Island (148dp × 34dp, y = 8dp):
+     * - Left: 8dp glowing emerald (wake-word armed) or cyan dot.
+     * - Center: 40dp pure pitch-black camera punch-hole dead-zone.
+     * - Right: crisp 10sp mono "AERO".
+     * Tap anywhere -> expands into Listening; swipe up or long-press -> dims unobtrusively.
      */
-    private fun buildIdleHandleView(ctx: Context): View {
-        val handle = FrameLayout(ctx).apply {
-            layoutParams = FrameLayout.LayoutParams(dp(ctx, 24), dp(ctx, 64))
-            background = GradientDrawable().apply {
-                setColor(COLOR_OBSIDIAN_GLASS)
-                setStroke(dp(ctx, 1), COLOR_BORDER_SUBTLE)
-                cornerRadii = floatArrayOf(
-                    dp(ctx, 12).toFloat(), dp(ctx, 12).toFloat(),
-                    0f, 0f,
-                    0f, 0f,
-                    dp(ctx, 12).toFloat(), dp(ctx, 12).toFloat(),
-                )
-            }
-            elevation = dp(ctx, 6).toFloat()
-            contentDescription = "Wake AERO Assistant"
+    private fun buildIdleIslandView(ctx: Context, wakeWordArmed: Boolean): View {
+        val dotColor = if (wakeWordArmed) COLOR_ACCENT_ACTING else COLOR_ACCENT_LISTENING
+
+        val pill = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = FrameLayout.LayoutParams(dp(ctx, 148), dp(ctx, 34), Gravity.CENTER_HORIZONTAL)
+            setPadding(dp(ctx, 12), 0, dp(ctx, 12), 0)
+            background = roundedRect(
+                fillColor = COLOR_ISLAND_BLACK,
+                radiusPx = dp(ctx, 999),
+                strokeColor = COLOR_BORDER_SUBTLE,
+                strokeWidthPx = dp(ctx, 1),
+            )
+            elevation = dp(ctx, 8).toFloat()
+            contentDescription = "Wake AERO Dynamic Island"
         }
 
-        val accentBar = View(ctx).apply {
-            layoutParams = FrameLayout.LayoutParams(dp(ctx, 2), dp(ctx, 24), Gravity.CENTER)
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(COLOR_TEXT_PRIMARY, COLOR_ACCENT_LISTENING),
-            ).apply {
-                cornerRadius = dp(ctx, 2).toFloat()
+        // Left slot: glowing status dot
+        val leftSlot = FrameLayout(ctx).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+        }
+        val dotHalo = FrameLayout(ctx).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(ctx, 14), dp(ctx, 14), Gravity.START or Gravity.CENTER_VERTICAL)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(withAlpha(dotColor, 56))
             }
         }
-        handle.addView(accentBar)
+        val dotCore = View(ctx).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(ctx, 8), dp(ctx, 8), Gravity.CENTER)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(dotColor)
+            }
+        }
+        dotHalo.addView(dotCore)
+        leftSlot.addView(dotHalo)
+        pill.addView(leftSlot)
+
+        // Center 40dp clean black dead-zone spacer for front camera punch-hole
+        pill.addView(
+            View(ctx).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(ctx, 40), dp(ctx, 1))
+            },
+        )
+
+        // Right slot: crisp 10sp mono "AERO"
+        val rightLabel = TextView(ctx).apply {
+            text = "AERO"
+            setTextColor(COLOR_TEXT_PRIMARY)
+            textSize = 10f
+            letterSpacing = 0.14f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            maxLines = 1
+            isSingleLine = true
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        pill.addView(rightLabel)
 
         val touchSlop = ViewConfiguration.get(ctx).scaledTouchSlop
-        var startRawY = 0f
-        var startWindowY = 0
-        var dragged = false
+        var downY = 0f
+        var swipedUp = false
+        var longPressed = false
+        val longPressRunnable = Runnable {
+            longPressed = true
+            pill.animate().alpha(0.45f).setDuration(150L).start()
+        }
 
-        handle.setOnTouchListener { _, event ->
-            val params = chromeParams ?: return@setOnTouchListener false
-            val container = chromeContainer ?: return@setOnTouchListener false
-            val wm = windowManager ?: return@setOnTouchListener false
+        pill.setOnTouchListener { v, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    startRawY = event.rawY
-                    startWindowY = params.y
-                    dragged = false
+                    downY = event.rawY
+                    swipedUp = false
+                    longPressed = false
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    mainHandler.postDelayed(longPressRunnable, 420L)
                     true
                 }
 
                 MotionEvent.ACTION_MOVE -> {
-                    val dy = (event.rawY - startRawY).toInt()
+                    val dy = event.rawY - downY
                     if (abs(dy) > touchSlop) {
-                        dragged = true
-                        val maxY = (screenHeightPx(ctx) - dp(ctx, 120)).coerceAtLeast(dp(ctx, 72))
-                        val nextY = (startWindowY + dy).coerceIn(dp(ctx, 72), maxY)
-                        params.y = nextY
-                        handleOffsetY = nextY
-                        runCatching { wm.updateViewLayout(container, params) }
-                        refreshInteractiveBounds()
+                        mainHandler.removeCallbacks(longPressRunnable)
+                    }
+                    if (dy < -touchSlop * 1.4f) {
+                        swipedUp = true
+                        v.animate().alpha(0.42f).setDuration(140L).start()
                     }
                     true
                 }
 
                 MotionEvent.ACTION_UP -> {
-                    if (!dragged) {
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    if (!swipedUp && !longPressed) {
+                        v.alpha = 1f
                         onWakeListening()
                     }
+                    true
+                }
+
+                MotionEvent.ACTION_CANCEL -> {
+                    mainHandler.removeCallbacks(longPressRunnable)
                     true
                 }
 
                 else -> false
             }
         }
-        return handle
+
+        return pill
     }
 
     /**
-     * Window 2 Mode B: Obsidian Active Dock with Live Step Pill + perfectly centered
-     * [Steps] — (52dp Vector Voice Orb) — [STOP] pill.
+     * Expanded Active Dynamic Island growing seamlessly out of the top camera notch:
+     * - Camera-cutout-safe black header padding so text & buttons sit cleanly below the lens.
+     * - Single clean horizontal row: [40dp Orb] — [State/Step + 2-line Caption] — [36dp Stop/Close].
+     * - Tapping center text expands a sleek Steps Timeline drawer downward inside the same capsule.
      */
-    private fun buildActiveDockView(ctx: Context, snapshot: SessionSnapshot): View {
+    private fun buildActiveIslandView(
+        ctx: Context,
+        snapshot: SessionSnapshot,
+        islandWidth: Int,
+    ): View {
         val state = snapshot.state
         val isVoiceRecording = state is AgentState.Listening && state.isMicActive
+        val isPostRunReady = state is AgentState.Listening && !state.isMicActive
         val isOperatorBusy = state is AgentState.Thinking || state is AgentState.Acting
         val accentColor = accentColorFor(state)
-        val maxDockWidth = (screenWidthPx(ctx) - dp(ctx, 24)).coerceAtMost(dp(ctx, 360))
+        val topPad = islandTopContentPaddingPx(ctx)
 
-        val root = LinearLayout(ctx).apply {
+        val capsule = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
             clipChildren = false
             clipToPadding = false
+            setPadding(0, topPad, 0, dp(ctx, 12))
+            background = roundedRect(
+                fillColor = COLOR_ISLAND_GLASS,
+                radiusPx = dp(ctx, 28),
+                strokeColor = withAlpha(accentColor, 140),
+                strokeWidthPx = dp(ctx, 1.2f),
+            )
+            elevation = dp(ctx, 12).toFloat()
             layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
+                islandWidth,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER_HORIZONTAL,
             )
         }
 
-        // Expandable Steps Drawer (above live step pill).
-        if (stepsDrawerExpanded) {
-            root.addView(buildStepsDrawer(ctx, snapshot.steps, maxDockWidth))
-        }
-
-        // Live Step Pill above dock (#F2141416, 16dp radius, 1dp state-colored border).
-        val captionText = captionFor(state)
-        if (captionText.isNotBlank()) {
-            val stepCard = LinearLayout(ctx).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
-                setPadding(dp(ctx, 14), dp(ctx, 10), dp(ctx, 14), dp(ctx, 10))
-                background = roundedRect(
-                    fillColor = COLOR_SURFACE_GLASS,
-                    radiusPx = dp(ctx, 16),
-                    strokeColor = withAlpha(accentColor, 180),
-                    strokeWidthPx = dp(ctx, 1),
-                )
-                elevation = dp(ctx, 8).toFloat()
-            }
-
-            // Metadata header row: [STEP X/Y] chip + STATE LABEL
-            val metaRow = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER
-            }
-
-            val stepPair = stepProgressFor(snapshot)
-            if (stepPair != null) {
-                val stepChip = TextView(ctx).apply {
-                    text = "STEP ${stepPair.first}/${stepPair.second}"
-                    setTextColor(COLOR_TEXT_PRIMARY)
-                    textSize = 10.5f
-                    typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-                    setPadding(dp(ctx, 6), dp(ctx, 2), dp(ctx, 6), dp(ctx, 2))
-                    background = roundedRect(COLOR_SURFACE_2, dp(ctx, 6), COLOR_BORDER_SUBTLE, dp(ctx, 1))
-                }
-                metaRow.addView(
-                    stepChip,
-                    LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ).apply { marginEnd = dp(ctx, 8) },
-                )
-            }
-
-            val stateBadge = TextView(ctx).apply {
-                text = stateLabelFor(state)
-                setTextColor(accentColor)
-                textSize = 10.5f
-                letterSpacing = 0.12f
-                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-                maxLines = 1
-                isSingleLine = true
-                ellipsize = TextUtils.TruncateAt.END
-            }
-            metaRow.addView(stateBadge)
-            stepCard.addView(metaRow)
-
-            val captionView = TextView(ctx).apply {
-                text = captionText
-                setTextColor(COLOR_TEXT_PRIMARY)
-                textSize = 13.5f
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.END
-                gravity = Gravity.CENTER
-                maxWidth = maxDockWidth - dp(ctx, 28)
-                setPadding(0, dp(ctx, 4), 0, 0)
-            }
-            stepCard.addView(captionView)
-
-            val stepCardLp = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                bottomMargin = dp(ctx, 8)
-            }
-            root.addView(stepCard, stepCardLp)
-        }
-
-        // Perfectly centered obsidian control pill: [Steps]  (52dp Vector Orb)  [STOP]
-        val controlRow = LinearLayout(ctx).apply {
+        // Main horizontal Island header row
+        val headerRow = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
+            gravity = Gravity.CENTER_VERTICAL
             clipChildren = false
             clipToPadding = false
-            setPadding(dp(ctx, 8), dp(ctx, 8), dp(ctx, 8), dp(ctx, 8))
-            background = roundedRect(
-                fillColor = COLOR_DOCK_GLASS,
-                radiusPx = dp(ctx, 999),
-                strokeColor = COLOR_BORDER_SUBTLE,
-                strokeWidthPx = dp(ctx, 1),
+            setPadding(dp(ctx, 12), 0, dp(ctx, 12), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
             )
-            elevation = dp(ctx, 10).toFloat()
         }
 
-        val sideMinWidth = dp(ctx, 90)
-        val sideHeight = dp(ctx, 40)
-
-        val stepsLabel = if (snapshot.steps.isEmpty()) "Steps" else "Steps · ${snapshot.steps.size}"
-        val stepsPill = makeDockButton(
-            ctx = ctx,
-            label = stepsLabel,
-            fillColor = if (stepsDrawerExpanded) COLOR_SURFACE_2 else COLOR_SURFACE_1,
-            textColor = COLOR_TEXT_PRIMARY,
-            strokeColor = if (stepsDrawerExpanded) accentColor else COLOR_BORDER_SUBTLE,
-            minWidthPx = sideMinWidth,
-            heightPx = sideHeight,
-        ) {
-            stepsDrawerExpanded = !stepsDrawerExpanded
-            renderSnapshotInternal(lastSnapshot)
-        }
-
-        // 52dp Obsidian Vector Voice Orb (no ugly raw text glyphs!)
+        // Left: 40dp Canvas Orb with live RMS ring & vector icon
         val orbContainer = FrameLayout(ctx).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(ctx, 52), dp(ctx, 52)).apply {
-                marginStart = dp(ctx, 12)
-                marginEnd = dp(ctx, 12)
-            }
-            elevation = dp(ctx, 6).toFloat()
+            layoutParams = LinearLayout.LayoutParams(dp(ctx, 40), dp(ctx, 40))
             contentDescription = when {
                 isVoiceRecording -> "Send voice command"
                 isOperatorBusy -> "Stop AERO operator"
@@ -567,8 +583,8 @@ class SkydiveOverlayManager(
             }
             setOnClickListener {
                 when {
-                    state is AgentState.Listening && state.isMicActive -> onStopVoiceListen()
-                    state is AgentState.Thinking || state is AgentState.Acting -> onHardStop("Stopped from orb")
+                    isVoiceRecording -> onStopVoiceListen()
+                    isOperatorBusy -> onHardStop("Stopped from Dynamic Island")
                     else -> onWakeListening()
                 }
             }
@@ -592,47 +608,135 @@ class SkydiveOverlayManager(
             startOrbPulse(orbContainer)
         }
 
-        // CRED Crimson NeoPOP STOP button
-        val stopPill = makeDockButton(
-            ctx = ctx,
-            label = "STOP",
-            fillColor = COLOR_ACCENT_DANGER,
-            textColor = COLOR_TEXT_PRIMARY,
-            strokeColor = Color.parseColor("#FF7A66"),
-            minWidthPx = sideMinWidth,
-            heightPx = sideHeight,
-            letterSpaced = true,
-        ) {
-            onHardStop("Stopped by user from overlay")
-        }
-
-        controlRow.addView(stepsPill)
-        controlRow.addView(orbContainer)
-        controlRow.addView(stopPill)
-        root.addView(controlRow)
-
-        return root
-    }
-
-    private fun buildStepsDrawer(
-        ctx: Context,
-        steps: List<StepLogEntry>,
-        maxWidth: Int,
-    ): View {
-        val card = LinearLayout(ctx).apply {
+        // Center: State/Step micro-row + crisp 1-to-2 line white caption (tappable for Steps drawer)
+        val centerCol = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(ctx, 16), dp(ctx, 12), dp(ctx, 16), dp(ctx, 12))
-            background = roundedRect(
-                fillColor = COLOR_SURFACE_GLASS,
-                radiusPx = dp(ctx, 16),
-                strokeColor = COLOR_BORDER_SUBTLE,
-                strokeWidthPx = dp(ctx, 1),
-            )
-            elevation = dp(ctx, 10).toFloat()
-            layoutParams = LinearLayout.LayoutParams(maxWidth, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(ctx, 8)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(ctx, 12)
+                marginEnd = dp(ctx, 10)
+            }
+            setOnClickListener {
+                stepsDrawerExpanded = !stepsDrawerExpanded
+                renderSnapshotInternal(lastSnapshot)
             }
         }
+
+        val metaRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val stepPair = stepProgressFor(snapshot)
+        if (stepPair != null) {
+            val stepChip = TextView(ctx).apply {
+                text = "STEP ${stepPair.first}/${stepPair.second}"
+                setTextColor(COLOR_TEXT_PRIMARY)
+                textSize = 9.5f
+                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                maxLines = 1
+                isSingleLine = true
+                setPadding(dp(ctx, 5), dp(ctx, 1.5f), dp(ctx, 5), dp(ctx, 1.5f))
+                background = roundedRect(COLOR_SURFACE_2, dp(ctx, 5), COLOR_BORDER_SUBTLE, dp(ctx, 1))
+            }
+            metaRow.addView(
+                stepChip,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { marginEnd = dp(ctx, 6) },
+            )
+        }
+
+        val stateLabelText = buildString {
+            append(stateLabelFor(state))
+            if (snapshot.steps.isNotEmpty()) {
+                append(" · STEPS (${snapshot.steps.size})")
+            }
+        }
+        val stateBadge = TextView(ctx).apply {
+            text = stateLabelText
+            setTextColor(accentColor)
+            textSize = 10f
+            letterSpacing = 0.09f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            maxLines = 1
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        metaRow.addView(stateBadge)
+        centerCol.addView(metaRow)
+
+        val captionView = TextView(ctx).apply {
+            text = captionFor(state)
+            setTextColor(COLOR_TEXT_PRIMARY)
+            textSize = 13f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(ctx, 3), 0, 0)
+        }
+        centerCol.addView(captionView)
+
+        // Right: 36dp circular Crimson STOP button (or subtle Collapse × when post-run READY)
+        val rightAction = IslandActionCircleView(
+            context = ctx,
+            fillColor = if (isPostRunReady) COLOR_SURFACE_2 else COLOR_ACCENT_DANGER,
+            strokeColor = if (isPostRunReady) COLOR_BORDER_CRISP else Color.parseColor("#FF7A66"),
+            iconColor = if (isPostRunReady) COLOR_TEXT_SECONDARY else COLOR_TEXT_PRIMARY,
+            drawStopSquare = !isPostRunReady && (isOperatorBusy || isVoiceRecording),
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(ctx, 36), dp(ctx, 36))
+            contentDescription = if (isPostRunReady) "Collapse Dynamic Island" else "STOP"
+            setOnClickListener {
+                if (isPostRunReady) {
+                    stepsDrawerExpanded = false
+                    onCollapseToIdle()
+                } else {
+                    onHardStop("Stopped from Dynamic Island")
+                }
+            }
+        }
+
+        headerRow.addView(orbContainer)
+        headerRow.addView(centerCol)
+        headerRow.addView(rightAction)
+        capsule.addView(headerRow)
+
+        // Expandable Steps Timeline drawer inside the same Dynamic Island capsule
+        if (stepsDrawerExpanded) {
+            capsule.addView(buildInlineStepsDrawer(ctx, snapshot.steps))
+        }
+
+        return capsule
+    }
+
+    private fun buildInlineStepsDrawer(
+        ctx: Context,
+        steps: List<StepLogEntry>,
+    ): View {
+        val drawer = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(ctx, 14), dp(ctx, 10), dp(ctx, 14), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+
+        // Hairline divider
+        drawer.addView(
+            View(ctx).apply {
+                setBackgroundColor(COLOR_BORDER_SUBTLE)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dp(ctx, 1),
+                ).apply { bottomMargin = dp(ctx, 10) }
+            },
+        )
 
         val headerRow = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -640,11 +744,11 @@ class SkydiveOverlayManager(
         }
         headerRow.addView(
             TextView(ctx).apply {
-                text = "RECENT STEPS"
+                text = "STEPS TIMELINE"
                 setTextColor(COLOR_TEXT_MUTED)
-                textSize = 11f
+                textSize = 10f
                 letterSpacing = 0.12f
-                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             },
         )
@@ -660,9 +764,9 @@ class SkydiveOverlayManager(
                 onCollapseToIdle()
             },
         )
-        card.addView(headerRow)
+        drawer.addView(headerRow)
 
-        // Quick-command row.
+        // Quick-command row
         val quickRow = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -692,21 +796,21 @@ class SkydiveOverlayManager(
             }
             quickRow.addView(chip, lp)
         }
-        card.addView(quickRow)
+        drawer.addView(quickRow)
 
         if (steps.isEmpty()) {
-            card.addView(
+            drawer.addView(
                 TextView(ctx).apply {
-                    text = "No steps yet — speak a request or pick a quick action above."
+                    text = "No steps yet — speak a request or pick a quick action."
                     setTextColor(COLOR_TEXT_SECONDARY)
-                    textSize = 12.5f
+                    textSize = 12f
                 },
             )
         } else {
             val scroll = ScrollView(ctx).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    dp(ctx, 130),
+                    dp(ctx, 124),
                 )
             }
             val list = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
@@ -715,30 +819,32 @@ class SkydiveOverlayManager(
                     val mark = if (entry.succeeded) "✓" else "•"
                     text = "$mark ${entry.summary}  (${entry.routeBadge} · ${entry.latencyMs}ms)"
                     setTextColor(if (entry.succeeded) COLOR_TEXT_PRIMARY else Color.parseColor("#FCA5A5"))
-                    textSize = 12.5f
-                    setPadding(0, dp(ctx, 4), 0, dp(ctx, 4))
+                    textSize = 12f
+                    setPadding(0, dp(ctx, 3.5f), 0, dp(ctx, 3.5f))
                 }
                 list.addView(row)
             }
             scroll.addView(list)
-            card.addView(scroll)
+            drawer.addView(scroll)
         }
 
-        return card
+        return drawer
     }
 
     /**
-     * Window 2 Mode C: Plain-English Confirmation Card in Obsidian × CRED Amber.
+     * Confirmation Dynamic Island expanding smoothly from the top with amber border
+     * and camera-safe top padding.
      */
-    private fun buildConfirmCardView(ctx: Context, request: ConfirmRequest): View {
+    private fun buildConfirmIslandView(ctx: Context, request: ConfirmRequest): View {
+        val topPad = islandTopContentPaddingPx(ctx)
         val card = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(ctx, 16), dp(ctx, 16), dp(ctx, 16), dp(ctx, 16))
+            setPadding(dp(ctx, 16), topPad, dp(ctx, 16), dp(ctx, 16))
             background = roundedRect(
-                fillColor = COLOR_SURFACE_GLASS,
-                radiusPx = dp(ctx, 16),
+                fillColor = COLOR_ISLAND_GLASS,
+                radiusPx = dp(ctx, 28),
                 strokeColor = COLOR_ACCENT_CONFIRM,
-                strokeWidthPx = dp(ctx, 1.5f),
+                strokeWidthPx = dp(ctx, 1.4f),
             )
             elevation = dp(ctx, 12).toFloat()
             layoutParams = FrameLayout.LayoutParams(
@@ -756,9 +862,9 @@ class SkydiveOverlayManager(
             TextView(ctx).apply {
                 text = "CONFIRM ACTION"
                 setTextColor(COLOR_ACCENT_CONFIRM)
-                textSize = 11f
+                textSize = 10.5f
                 letterSpacing = 0.12f
-                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             },
         )
@@ -767,9 +873,9 @@ class SkydiveOverlayManager(
                 TextView(ctx).apply {
                     text = request.appLabel
                     setTextColor(COLOR_TEXT_PRIMARY)
-                    textSize = 11f
+                    textSize = 10.5f
                     typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-                    setPadding(dp(ctx, 8), dp(ctx, 3), dp(ctx, 8), dp(ctx, 3))
+                    setPadding(dp(ctx, 8), dp(ctx, 2.5f), dp(ctx, 8), dp(ctx, 2.5f))
                     background = roundedRect(COLOR_SURFACE_2, dp(ctx, 6), COLOR_BORDER_SUBTLE, dp(ctx, 1))
                 },
             )
@@ -780,7 +886,7 @@ class SkydiveOverlayManager(
             TextView(ctx).apply {
                 text = request.summaryTitle
                 setTextColor(COLOR_TEXT_PRIMARY)
-                textSize = 16f
+                textSize = 15.5f
                 typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -796,12 +902,12 @@ class SkydiveOverlayManager(
             val fieldsBox = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(ctx, 12), dp(ctx, 10), dp(ctx, 12), dp(ctx, 10))
-                background = roundedRect(COLOR_BG_INPUT, dp(ctx, 10), COLOR_BORDER_SUBTLE, dp(ctx, 1))
+                background = roundedRect(COLOR_SURFACE_1, dp(ctx, 12), COLOR_BORDER_SUBTLE, dp(ctx, 1))
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                 ).apply {
-                    bottomMargin = dp(ctx, 14)
+                    bottomMargin = dp(ctx, 12)
                 }
             }
             request.fields.forEachIndexed { idx, (label, value) ->
@@ -814,7 +920,7 @@ class SkydiveOverlayManager(
                     TextView(ctx).apply {
                         text = label
                         setTextColor(COLOR_TEXT_SECONDARY)
-                        textSize = 13f
+                        textSize = 12.5f
                         layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.42f)
                     },
                 )
@@ -822,7 +928,7 @@ class SkydiveOverlayManager(
                     TextView(ctx).apply {
                         text = value
                         setTextColor(COLOR_TEXT_PRIMARY)
-                        textSize = 13f
+                        textSize = 12.5f
                         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
                         gravity = Gravity.END
                         layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.58f)
@@ -847,17 +953,17 @@ class SkydiveOverlayManager(
             ctx = ctx,
             label = "APPROVE",
             fillColor = COLOR_ACCENT_ACTING,
-            textColor = COLOR_BG_CANVAS,
+            textColor = COLOR_ISLAND_BLACK,
             strokeColor = Color.parseColor("#34D399"),
         ) { onApproveConfirm() }
 
         buttonRow.addView(
             cancelBtn,
-            LinearLayout.LayoutParams(0, dp(ctx, 48), 1f).apply { marginEnd = dp(ctx, 8) },
+            LinearLayout.LayoutParams(0, dp(ctx, 46), 1f).apply { marginEnd = dp(ctx, 6) },
         )
         buttonRow.addView(
             approveBtn,
-            LinearLayout.LayoutParams(0, dp(ctx, 48), 1f).apply { marginStart = dp(ctx, 8) },
+            LinearLayout.LayoutParams(0, dp(ctx, 46), 1f).apply { marginStart = dp(ctx, 6) },
         )
         card.addView(buttonRow)
 
@@ -865,51 +971,53 @@ class SkydiveOverlayManager(
     }
 
     /**
-     * Window 2 Mode D: Non-Blocking Secure Screen Banner at top of screen.
+     * Compact Top Privacy Pause Dynamic Island for banking / FLAG_SECURE screens.
      */
-    private fun buildSecureBannerView(ctx: Context): View {
-        val maxWidth = (screenWidthPx(ctx) - dp(ctx, 32)).coerceAtMost(dp(ctx, 372))
+    private fun buildSecureIslandView(ctx: Context): View {
+        val topPad = islandTopContentPaddingPx(ctx)
         val banner = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(ctx, 14), dp(ctx, 10), dp(ctx, 14), dp(ctx, 10))
+            setPadding(dp(ctx, 14), topPad, dp(ctx, 14), dp(ctx, 12))
             background = roundedRect(
-                fillColor = Color.parseColor("#F21A1012"),
-                radiusPx = dp(ctx, 16),
-                strokeColor = COLOR_ACCENT_DANGER,
-                strokeWidthPx = dp(ctx, 1),
+                fillColor = COLOR_ISLAND_GLASS,
+                radiusPx = dp(ctx, 28),
+                strokeColor = withAlpha(COLOR_ACCENT_CONFIRM, 190),
+                strokeWidthPx = dp(ctx, 1.2f),
             )
-            elevation = dp(ctx, 8).toFloat()
-            layoutParams = FrameLayout.LayoutParams(maxWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
+            elevation = dp(ctx, 10).toFloat()
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER_HORIZONTAL,
+            )
         }
 
-        val dot = View(ctx).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(ctx, 8), dp(ctx, 8)).apply {
+        val lockBadge = LockGlyphView(ctx, COLOR_ACCENT_CONFIRM).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(ctx, 24), dp(ctx, 24)).apply {
                 marginEnd = dp(ctx, 10)
-            }
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(COLOR_ACCENT_DANGER)
             }
         }
         val messageView = TextView(ctx).apply {
-            text = "Private screen — AERO paused. You have full control."
+            text = "Privacy Pause · Banking screen hidden"
             setTextColor(COLOR_TEXT_PRIMARY)
-            textSize = 13f
+            textSize = 12.5f
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val dismiss = TextView(ctx).apply {
             text = "HIDE"
-            setTextColor(COLOR_ACCENT_DANGER)
-            textSize = 11f
+            setTextColor(COLOR_ACCENT_CONFIRM)
+            textSize = 10.5f
             letterSpacing = 0.08f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            setPadding(dp(ctx, 10), dp(ctx, 4), dp(ctx, 4), dp(ctx, 4))
+            setPadding(dp(ctx, 10), dp(ctx, 4), dp(ctx, 2), dp(ctx, 4))
             setOnClickListener { onCollapseToIdle() }
         }
 
-        banner.addView(dot)
+        banner.addView(lockBadge)
         banner.addView(messageView)
         banner.addView(dismiss)
         return banner
@@ -938,10 +1046,10 @@ class SkydiveOverlayManager(
         stopOrbPulse()
         orbPulseAnimator = ObjectAnimator.ofPropertyValuesHolder(
             orb,
-            PropertyValuesHolder.ofFloat(View.SCALE_X, 0.96f, 1.05f),
-            PropertyValuesHolder.ofFloat(View.SCALE_Y, 0.96f, 1.05f),
+            PropertyValuesHolder.ofFloat(View.SCALE_X, 0.95f, 1.05f),
+            PropertyValuesHolder.ofFloat(View.SCALE_Y, 0.95f, 1.05f),
         ).apply {
-            duration = 950L
+            duration = 900L
             repeatCount = ValueAnimator.INFINITE
             repeatMode = ValueAnimator.REVERSE
             start()
@@ -951,33 +1059,6 @@ class SkydiveOverlayManager(
     private fun stopOrbPulse() {
         orbPulseAnimator?.cancel()
         orbPulseAnimator = null
-    }
-
-    private fun makeDockButton(
-        ctx: Context,
-        label: String,
-        fillColor: Int,
-        textColor: Int,
-        strokeColor: Int,
-        minWidthPx: Int,
-        heightPx: Int,
-        letterSpaced: Boolean = false,
-        onClick: () -> Unit,
-    ): TextView = TextView(ctx).apply {
-        text = label
-        setTextColor(textColor)
-        textSize = 12.5f
-        if (letterSpaced) letterSpacing = 0.08f
-        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-        gravity = Gravity.CENTER
-        maxLines = 1
-        isSingleLine = true
-        ellipsize = TextUtils.TruncateAt.END
-        minWidth = minWidthPx.coerceAtLeast(dp(ctx, 90))
-        setPadding(dp(ctx, 14), 0, dp(ctx, 14), 0)
-        background = roundedRect(fillColor, dp(ctx, 999), strokeColor, dp(ctx, 1))
-        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, heightPx)
-        setOnClickListener { onClick() }
     }
 
     private fun makeCompactChip(
@@ -990,10 +1071,12 @@ class SkydiveOverlayManager(
     ): TextView = TextView(ctx).apply {
         text = label
         setTextColor(textColor)
-        textSize = 12f
+        textSize = 11.5f
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         gravity = Gravity.CENTER
-        setPadding(dp(ctx, 10), dp(ctx, 6), dp(ctx, 10), dp(ctx, 6))
+        maxLines = 1
+        isSingleLine = true
+        setPadding(dp(ctx, 10), dp(ctx, 5), dp(ctx, 10), dp(ctx, 5))
         background = roundedRect(fillColor, dp(ctx, 999), strokeColor, dp(ctx, 1))
         setOnClickListener { onClick() }
     }
@@ -1008,11 +1091,13 @@ class SkydiveOverlayManager(
     ): TextView = TextView(ctx).apply {
         text = label
         setTextColor(textColor)
-        textSize = 13f
+        textSize = 12.5f
         letterSpacing = 0.08f
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         gravity = Gravity.CENTER
-        background = roundedRect(fillColor, dp(ctx, 10), strokeColor, dp(ctx, 1))
+        maxLines = 1
+        isSingleLine = true
+        background = roundedRect(fillColor, dp(ctx, 12), strokeColor, dp(ctx, 1))
         setOnClickListener { onClick() }
     }
 
@@ -1035,8 +1120,9 @@ class SkydiveOverlayManager(
                 ?.shortName
                 ?.uppercase(Locale.US)
                 ?: afterPrefix.uppercase(Locale.US)
-            "THINKING · $shortName"
+            if (shortName.isBlank()) "THINKING" else "THINKING · $shortName"
         }
+
         is AgentState.Acting -> "ACTING"
         is AgentState.Guiding -> "GUIDING"
         is AgentState.AwaitingConfirm -> "CONFIRM"
@@ -1050,8 +1136,9 @@ class SkydiveOverlayManager(
         is AgentState.Listening -> state.caption.ifBlank {
             if (state.isMicActive) "Listening — tap orb to send" else "Ready — tap orb to speak"
         }
-        is AgentState.Thinking -> state.caption
-        is AgentState.Acting -> state.caption
+
+        is AgentState.Thinking -> state.caption.ifBlank { "Thinking..." }
+        is AgentState.Acting -> state.caption.ifBlank { "Executing on screen..." }
         is AgentState.Guiding -> state.caption.ifBlank { "Tap ${state.label}" }
         is AgentState.AwaitingConfirm -> state.request.summaryTitle
         is AgentState.SecurePaused -> state.reason
@@ -1085,28 +1172,35 @@ class SkydiveOverlayManager(
     private fun withAlpha(color: Int, alpha: Int): Int =
         Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color))
 
-    private fun bottomOverlayOffsetY(ctx: Context): Int {
-        val wm = windowManager
-        return if (wm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bottomInset = wm.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
-                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
-            ).bottom
-            bottomInset + dp(ctx, 16)
-        } else {
-            dp(ctx, 24)
+    private fun WindowManager.LayoutParams.applyCutoutAndInsetDefaults() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            fitInsetsTypes = 0
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            @Suppress("DEPRECATION")
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
     }
 
-    private fun topOverlayOffsetY(ctx: Context): Int {
+    /**
+     * Computes camera-cutout-safe top padding inside the Expanded Dynamic Island (anchored at y = 8dp)
+     * so the pitch-black capsule grows seamlessly out of the camera notch while all text and buttons
+     * sit cleanly below the front camera lens.
+     */
+    private fun islandTopContentPaddingPx(ctx: Context): Int {
         val wm = windowManager
-        return if (wm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val topInset = wm.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
-                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
+        val cutoutClearance = if (wm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val insets = wm.currentWindowMetrics.windowInsets
+            val cutoutBottom = insets.displayCutout?.boundingRectTop?.bottom ?: 0
+            val statusTop = insets.getInsetsIgnoringVisibility(
+                WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout(),
             ).top
-            topInset + dp(ctx, 8)
+            maxOf(cutoutBottom, statusTop, dp(ctx, 34))
         } else {
-            dp(ctx, 44)
+            dp(ctx, 34)
         }
+        return (cutoutClearance - dp(ctx, ISLAND_TOP_MARGIN_DP) + dp(ctx, 4))
+            .coerceIn(dp(ctx, 14), dp(ctx, 48))
     }
 
     private fun screenWidthPx(ctx: Context): Int {
@@ -1115,15 +1209,6 @@ class SkydiveOverlayManager(
             wm.currentWindowMetrics.bounds.width()
         } else {
             ctx.resources.displayMetrics.widthPixels
-        }
-    }
-
-    private fun screenHeightPx(ctx: Context): Int {
-        val wm = windowManager ?: return ctx.resources.displayMetrics.heightPixels
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            wm.currentWindowMetrics.bounds.height()
-        } else {
-            ctx.resources.displayMetrics.heightPixels
         }
     }
 
@@ -1142,8 +1227,96 @@ class SkydiveOverlayManager(
     }
 
     /**
-     * Custom Canvas-drawn 52dp Voice Orb with obsidian #141416 core, 2.5dp animated state ring,
-     * reactive audio ring, and crisp vector icon (Mic / Sparkle / Bolt / Target / Stop).
+     * Crisp 36dp circular Dynamic Island right-hand action button (drawn vector Stop square or Close ×).
+     */
+    private class IslandActionCircleView(
+        context: Context,
+        fillColor: Int,
+        strokeColor: Int,
+        iconColor: Int,
+        private val drawStopSquare: Boolean,
+    ) : View(context) {
+        private val density = resources.displayMetrics.density
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = fillColor
+        }
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1f * density
+            color = strokeColor
+        }
+        private val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = if (drawStopSquare) Paint.Style.FILL else Paint.Style.STROKE
+            strokeWidth = 2f * density
+            strokeCap = Paint.Cap.ROUND
+            color = iconColor
+        }
+        private val rect = RectF()
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+            val cx = w / 2f
+            val cy = h / 2f
+            val r = minOf(w, h) / 2f - strokePaint.strokeWidth
+            canvas.drawCircle(cx, cy, r, fillPaint)
+            canvas.drawCircle(cx, cy, r, strokePaint)
+
+            if (drawStopSquare) {
+                val half = 5.2f * density
+                rect.set(cx - half, cy - half, cx + half, cy + half)
+                canvas.drawRoundRect(rect, 2.2f * density, 2.2f * density, glyphPaint)
+            } else {
+                val half = 4.8f * density
+                canvas.drawLine(cx - half, cy - half, cx + half, cy + half, glyphPaint)
+                canvas.drawLine(cx + half, cy - half, cx - half, cy + half, glyphPaint)
+            }
+        }
+    }
+
+    /**
+     * Crisp vector lock icon for the Privacy Pause Dynamic Island.
+     */
+    private class LockGlyphView(
+        context: Context,
+        tint: Int,
+    ) : View(context) {
+        private val density = resources.displayMetrics.density
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.9f * density
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            color = tint
+        }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = withAlphaStatic(tint, 40)
+        }
+        private val rect = RectF()
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val cx = width / 2f
+            val cy = height / 2f
+            val d = density
+            canvas.drawCircle(cx, cy, minOf(width, height) / 2f, fillPaint)
+
+            // Shackle
+            rect.set(cx - 3.6f * d, cy - 6.6f * d, cx + 3.6f * d, cy + 0.6f * d)
+            canvas.drawArc(rect, 180f, 180f, false, strokePaint)
+            // Body
+            rect.set(cx - 5.2f * d, cy - 1.2f * d, cx + 5.2f * d, cy + 5.8f * d)
+            canvas.drawRoundRect(rect, 2f * d, 2f * d, strokePaint)
+        }
+    }
+
+    /**
+     * Custom Canvas-drawn 40dp Dynamic Island Orb with obsidian core, 2dp animated state ring,
+     * live mic RMS amplitude halo, and crisp scalable vector icon (Mic / Sparkle / Bolt / Target / Check / Stop).
      */
     private class OrbIconView(context: Context) : View(context) {
         private val density = resources.displayMetrics.density
@@ -1157,7 +1330,7 @@ class SkydiveOverlayManager(
         }
         private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 2.5f * density
+            strokeWidth = 2.0f * density
             color = COLOR_ACCENT_LISTENING
         }
         private val rmsHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1168,7 +1341,7 @@ class SkydiveOverlayManager(
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
-            strokeWidth = 2.0f * density
+            strokeWidth = 1.85f * density
             color = COLOR_TEXT_PRIMARY
         }
         private val iconFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1199,56 +1372,65 @@ class SkydiveOverlayManager(
             val cy = h / 2f
             val ringHalf = ringPaint.strokeWidth / 2f
             val radius = (minOf(w, h) / 2f) - ringHalf - 1f
+            val u = minOf(w, h) / 48f
 
             // Obsidian core
             canvas.drawCircle(cx, cy, radius, corePaint)
 
             // Reactive translucent inner energy glow while listening
             if ((agentState as? AgentState.Listening)?.isMicActive == true && micLevel > 0.02f) {
-                val alpha = (28 + micLevel * 72f).toInt().coerceIn(0, 120)
+                val alpha = (34 + micLevel * 84f).toInt().coerceIn(0, 130)
                 rmsHaloPaint.color = Color.argb(
                     alpha,
                     Color.red(ringColor),
                     Color.green(ringColor),
                     Color.blue(ringColor),
                 )
-                val glowRadius = radius * (0.45f + 0.45f * micLevel)
+                val glowRadius = radius * (0.45f + 0.48f * micLevel)
                 canvas.drawCircle(cx, cy, glowRadius, rmsHaloPaint)
             }
 
-            // 2.5dp state-colored ring
+            // State-colored ring
             canvas.drawCircle(cx, cy, radius, ringPaint)
 
-            // Crisp white vector glyph
-            when (agentState) {
-                is AgentState.Listening, is AgentState.Idle -> drawMicIcon(canvas, cx, cy)
-                is AgentState.Thinking -> drawSparkleIcon(canvas, cx, cy)
-                is AgentState.Acting -> drawBoltIcon(canvas, cx, cy)
-                is AgentState.Guiding -> drawTargetIcon(canvas, cx, cy)
+            // Crisp scalable white vector glyph
+            when (val st = agentState) {
+                is AgentState.Listening -> {
+                    if (st.isMicActive) drawMicIcon(canvas, cx, cy, u)
+                    else drawCheckIcon(canvas, cx, cy, u)
+                }
+
+                is AgentState.Idle -> drawMicIcon(canvas, cx, cy, u)
+                is AgentState.Thinking -> drawSparkleIcon(canvas, cx, cy, u)
+                is AgentState.Acting -> drawBoltIcon(canvas, cx, cy, u)
+                is AgentState.Guiding -> drawTargetIcon(canvas, cx, cy, u)
                 is AgentState.AwaitingConfirm,
                 is AgentState.SecurePaused,
                 is AgentState.UserOverride,
-                -> drawStopSquareIcon(canvas, cx, cy)
+                -> drawStopSquareIcon(canvas, cx, cy, u)
             }
         }
 
-        private fun drawMicIcon(canvas: Canvas, cx: Float, cy: Float) {
-            val d = density
-            // Capsule body
-            tempRect.set(cx - 3.4f * d, cy - 8.5f * d, cx + 3.4f * d, cy + 1.5f * d)
-            canvas.drawRoundRect(tempRect, 3.4f * d, 3.4f * d, iconFillPaint)
-            // Cradle arc
-            tempRect.set(cx - 6.6f * d, cy - 4.2f * d, cx + 6.6f * d, cy + 5.6f * d)
+        private fun drawMicIcon(canvas: Canvas, cx: Float, cy: Float, u: Float) {
+            tempRect.set(cx - 3.4f * u, cy - 8.5f * u, cx + 3.4f * u, cy + 1.5f * u)
+            canvas.drawRoundRect(tempRect, 3.4f * u, 3.4f * u, iconFillPaint)
+            tempRect.set(cx - 6.6f * u, cy - 4.2f * u, cx + 6.6f * u, cy + 5.6f * u)
             canvas.drawArc(tempRect, 15f, 150f, false, iconStrokePaint)
-            // Vertical stem & foot
-            canvas.drawLine(cx, cy + 5.6f * d, cx, cy + 9.0f * d, iconStrokePaint)
-            canvas.drawLine(cx - 3.4f * d, cy + 9.0f * d, cx + 3.4f * d, cy + 9.0f * d, iconStrokePaint)
+            canvas.drawLine(cx, cy + 5.6f * u, cx, cy + 9.0f * u, iconStrokePaint)
+            canvas.drawLine(cx - 3.4f * u, cy + 9.0f * u, cx + 3.4f * u, cy + 9.0f * u, iconStrokePaint)
         }
 
-        private fun drawSparkleIcon(canvas: Canvas, cx: Float, cy: Float) {
-            val d = density
-            val rOuter = 8.5f * d
-            val rInner = 2.6f * d
+        private fun drawCheckIcon(canvas: Canvas, cx: Float, cy: Float, u: Float) {
+            tempPath.reset()
+            tempPath.moveTo(cx - 6.5f * u, cy + 0.5f * u)
+            tempPath.lineTo(cx - 1.5f * u, cy + 5.5f * u)
+            tempPath.lineTo(cx + 7.2f * u, cy - 5.2f * u)
+            canvas.drawPath(tempPath, iconStrokePaint)
+        }
+
+        private fun drawSparkleIcon(canvas: Canvas, cx: Float, cy: Float, u: Float) {
+            val rOuter = 8.5f * u
+            val rInner = 2.6f * u
             tempPath.reset()
             tempPath.moveTo(cx, cy - rOuter)
             tempPath.quadTo(cx + rInner * 0.4f, cy - rInner * 0.4f, cx + rOuter, cy)
@@ -1257,47 +1439,42 @@ class SkydiveOverlayManager(
             tempPath.quadTo(cx - rInner * 0.4f, cy - rInner * 0.4f, cx, cy - rOuter)
             tempPath.close()
             canvas.drawPath(tempPath, iconFillPaint)
-
-            // Secondary micro star at upper right
-            canvas.drawCircle(cx + 6.5f * d, cy - 6.0f * d, 1.4f * d, iconFillPaint)
+            canvas.drawCircle(cx + 6.5f * u, cy - 6.0f * u, 1.4f * u, iconFillPaint)
         }
 
-        private fun drawBoltIcon(canvas: Canvas, cx: Float, cy: Float) {
-            val d = density
+        private fun drawBoltIcon(canvas: Canvas, cx: Float, cy: Float, u: Float) {
             tempPath.reset()
-            tempPath.moveTo(cx + 1.2f * d, cy - 9.0f * d)
-            tempPath.lineTo(cx - 6.2f * d, cy + 0.8f * d)
-            tempPath.lineTo(cx - 0.6f * d, cy + 0.8f * d)
-            tempPath.lineTo(cx - 1.8f * d, cy + 9.0f * d)
-            tempPath.lineTo(cx + 6.2f * d, cy - 1.0f * d)
-            tempPath.lineTo(cx + 0.6f * d, cy - 1.0f * d)
+            tempPath.moveTo(cx + 1.2f * u, cy - 9.0f * u)
+            tempPath.lineTo(cx - 6.2f * u, cy + 0.8f * u)
+            tempPath.lineTo(cx - 0.6f * u, cy + 0.8f * u)
+            tempPath.lineTo(cx - 1.8f * u, cy + 9.0f * u)
+            tempPath.lineTo(cx + 6.2f * u, cy - 1.0f * u)
+            tempPath.lineTo(cx + 0.6f * u, cy - 1.0f * u)
             tempPath.close()
             canvas.drawPath(tempPath, iconFillPaint)
         }
 
-        private fun drawTargetIcon(canvas: Canvas, cx: Float, cy: Float) {
-            val d = density
-            canvas.drawCircle(cx, cy, 7.2f * d, iconStrokePaint)
-            canvas.drawCircle(cx, cy, 2.4f * d, iconFillPaint)
+        private fun drawTargetIcon(canvas: Canvas, cx: Float, cy: Float, u: Float) {
+            canvas.drawCircle(cx, cy, 7.2f * u, iconStrokePaint)
+            canvas.drawCircle(cx, cy, 2.4f * u, iconFillPaint)
         }
 
-        private fun drawStopSquareIcon(canvas: Canvas, cx: Float, cy: Float) {
-            val d = density
-            val half = 5.6f * d
+        private fun drawStopSquareIcon(canvas: Canvas, cx: Float, cy: Float, u: Float) {
+            val half = 5.4f * u
             tempRect.set(cx - half, cy - half, cx + half, cy + half)
-            canvas.drawRoundRect(tempRect, 2.2f * d, 2.2f * d, iconFillPaint)
+            canvas.drawRoundRect(tempRect, 2.2f * u, 2.2f * u, iconFillPaint)
         }
     }
 
     private companion object {
-        val COLOR_BG_CANVAS = Color.parseColor("#0D0D0D")
-        val COLOR_BG_INPUT = Color.parseColor("#0A0A0C")
-        val COLOR_SURFACE_1 = Color.parseColor("#141416")
-        val COLOR_SURFACE_2 = Color.parseColor("#1C1C1F")
-        val COLOR_OBSIDIAN_GLASS = Color.parseColor("#EB0D0D0D")
-        val COLOR_DOCK_GLASS = Color.parseColor("#F20D0D0D")
-        val COLOR_SURFACE_GLASS = Color.parseColor("#F2141416")
+        const val ISLAND_TOP_MARGIN_DP = 8
+
+        val COLOR_ISLAND_BLACK = Color.parseColor("#FF000000")
+        val COLOR_ISLAND_GLASS = Color.parseColor("#FA050507")
+        val COLOR_SURFACE_1 = Color.parseColor("#0E0E10")
+        val COLOR_SURFACE_2 = Color.parseColor("#161619")
         val COLOR_BORDER_SUBTLE = Color.parseColor("#27272A")
+        val COLOR_BORDER_CRISP = Color.parseColor("#323238")
         val COLOR_TEXT_PRIMARY = Color.parseColor("#FAFAFA")
         val COLOR_TEXT_SECONDARY = Color.parseColor("#A1A1AA")
         val COLOR_TEXT_MUTED = Color.parseColor("#71717A")
@@ -1307,5 +1484,8 @@ class SkydiveOverlayManager(
         val COLOR_ACCENT_ACTING = Color.parseColor("#06C270")
         val COLOR_ACCENT_CONFIRM = Color.parseColor("#F08D32")
         val COLOR_ACCENT_DANGER = Color.parseColor("#EE4D37")
+
+        fun withAlphaStatic(color: Int, alpha: Int): Int =
+            Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color))
     }
 }

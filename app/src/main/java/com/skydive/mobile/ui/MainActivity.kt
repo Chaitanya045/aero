@@ -22,7 +22,11 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -50,7 +54,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
@@ -60,6 +63,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -74,9 +79,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -98,12 +105,11 @@ import com.skydive.mobile.core.model.SessionSnapshot
 import com.skydive.mobile.core.model.StepLogEntry
 import com.skydive.mobile.core.model.SttBackend
 import com.skydive.mobile.ui.components.AeroCard
-import com.skydive.mobile.ui.components.AeroDeltaMark
+import com.skydive.mobile.ui.components.AeroHeroOrb
 import com.skydive.mobile.ui.components.AeroIcons
 import com.skydive.mobile.ui.components.AeroNeoPopButton
-import com.skydive.mobile.ui.components.AeroReactiveOrb
+import com.skydive.mobile.ui.components.AeroNeoPopCommandBar
 import com.skydive.mobile.ui.components.AeroSegmentedControl
-import com.skydive.mobile.ui.components.AeroStatusPill
 import com.skydive.mobile.ui.components.NeoPopVariant
 import com.skydive.mobile.ui.components.stateAccentColor
 import com.skydive.mobile.ui.theme.AeroColors
@@ -116,11 +122,6 @@ import kotlinx.coroutines.launch
 import java.text.NumberFormat
 import java.util.Locale
 
-private enum class CockpitTab {
-    COCKPIT,
-    ACTIVITY,
-}
-
 class MainActivity : AppCompatActivity() {
 
     private var host: MainAppHost? = null
@@ -132,6 +133,8 @@ class MainActivity : AppCompatActivity() {
     private var lastBiometricPromptId: String? = null
     private var activeConfirmDialog: AlertDialog? = null
     private var pendingVoiceAfterMicGrant = false
+    private var pendingWakeWordAfterMicGrant = false
+    private var pendingWakeWordName = ConfigStore.DEFAULT_WAKE_WORD
 
     private val screenCaptureLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -151,14 +154,20 @@ class MainActivity : AppCompatActivity() {
     ) { granted ->
         hasMicState.value = hasMicPermission()
         if (granted) {
-            toast("Microphone ready")
-            if (pendingVoiceAfterMicGrant) {
+            if (pendingWakeWordAfterMicGrant) {
+                pendingWakeWordAfterMicGrant = false
+                applyWakeWordConfig(enabled = true, rawName = pendingWakeWordName)
+            } else if (pendingVoiceAfterMicGrant) {
                 pendingVoiceAfterMicGrant = false
+                toast("Microphone ready")
                 host?.startVoiceListen()
+            } else {
+                toast("Microphone ready")
             }
         } else {
             pendingVoiceAfterMicGrant = false
-            toast("Microphone permission is needed for voice commands")
+            pendingWakeWordAfterMicGrant = false
+            toast("Microphone permission is needed for voice & wake word")
         }
     }
 
@@ -183,6 +192,8 @@ class MainActivity : AppCompatActivity() {
                 mode = configStore().executionMode,
                 activeModelId = configStore().modelId,
                 activeSttLabel = configStore().sttBackend.shortLabel,
+                wakeWordEnabled = configStore().wakeWordEnabled,
+                wakeWordName = configStore().wakeWordName,
             ),
         )
         val fallbackRmsFlow = MutableStateFlow(0f)
@@ -197,7 +208,6 @@ class MainActivity : AppCompatActivity() {
                 val hasMic by hasMicState
                 val configRev by configRevisionState
 
-                // Trigger BiometricPrompt automatically when an irreversible action awaits confirmation.
                 val confirmReq = (snapshot.state as? AgentState.AwaitingConfirm)?.request
                 LaunchedEffect(confirmReq?.id) {
                     if (confirmReq != null) {
@@ -212,7 +222,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                AeroCockpitScreen(
+                AeroAmbientHomeScreen(
                     snapshot = snapshot,
                     micRms = micRms,
                     hasMic = hasMic,
@@ -223,9 +233,19 @@ class MainActivity : AppCompatActivity() {
                     onSubmitCommand = { cmd ->
                         val cleaned = cmd.trim()
                         if (cleaned.isEmpty()) {
-                            toast("Type a request or tap Speak")
+                            toast("Type a command or tap the orb")
                         } else {
                             host?.submitCommand(cleaned)
+                        }
+                    },
+                    onUpdateWakeWord = { enabled, rawName ->
+                        val cleaned = rawName.trim().take(24).ifEmpty { ConfigStore.DEFAULT_WAKE_WORD }
+                        if (enabled && !hasMicPermission()) {
+                            pendingWakeWordName = cleaned
+                            pendingWakeWordAfterMicGrant = true
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        } else {
+                            applyWakeWordConfig(enabled = enabled, rawName = cleaned)
                         }
                     },
                     onSelectMode = { mode ->
@@ -247,7 +267,7 @@ class MainActivity : AppCompatActivity() {
                         if (!hasMicPermission()) {
                             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                         } else {
-                            toast("Microphone is already allowed")
+                            toast("Microphone is ready")
                         }
                     },
                     onOpenTestLab = {
@@ -325,6 +345,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun configStore(): ConfigStore = host?.configStore ?: fallbackConfigStore
+
+    private fun applyWakeWordConfig(enabled: Boolean, rawName: String) {
+        val cleaned = rawName.trim().take(24).ifEmpty { ConfigStore.DEFAULT_WAKE_WORD }
+        configStore().wakeWordEnabled = enabled
+        configStore().wakeWordName = cleaned
+        host?.setWakeWordConfig(enabled, cleaned)
+        configRevisionState.intValue += 1
+        toast(
+            if (enabled) "Listening for \"Hey $cleaned\""
+            else "Wake word saved (\"Hey $cleaned\" off)",
+        )
+    }
 
     private fun handleSpeakAction(state: AgentState) {
         val isVoiceRecording = (state as? AgentState.Listening)?.isMicActive == true
@@ -463,7 +495,7 @@ class MainActivity : AppCompatActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun AeroCockpitScreen(
+private fun AeroAmbientHomeScreen(
     snapshot: SessionSnapshot,
     micRms: Float,
     hasMic: Boolean,
@@ -472,6 +504,7 @@ private fun AeroCockpitScreen(
     onSpeakToggle: () -> Unit,
     onStopOperator: () -> Unit,
     onSubmitCommand: (String) -> Unit,
+    onUpdateWakeWord: (Boolean, String) -> Unit,
     onSelectMode: (ExecutionMode) -> Unit,
     onOpenAccessibility: () -> Unit,
     onOpenAppInfo: () -> Unit,
@@ -487,24 +520,83 @@ private fun AeroCockpitScreen(
     onSaveGroqKey: (String) -> Unit,
     onTestConnection: suspend () -> Result<Pair<String, Long>>,
 ) {
-    var selectedTab by rememberSaveable { mutableStateOf(CockpitTab.COCKPIT) }
-    var showEngineSheet by rememberSaveable { mutableStateOf(false) }
+    var commandText by rememberSaveable { mutableStateOf("") }
+    var showActivitySheet by rememberSaveable { mutableStateOf(false) }
+    var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
 
-    val cloudConfig = remember(configRevision) { configStore.currentCloudConfig() }
-    val needsAttention = !snapshot.accessibilityConnected || !cloudConfig.isConfigured
+    val state = snapshot.state
+    val isVoiceRecording = (state as? AgentState.Listening)?.isMicActive == true
+    val isRunning = state is AgentState.Thinking ||
+        state is AgentState.Acting ||
+        state is AgentState.Guiding
+    val needsSetup = !snapshot.accessibilityConnected || !hasMic
 
-    Column(
+    val targetGlowColor = when (state) {
+        is AgentState.Listening -> if (state.isMicActive) AeroColors.AccentListening else AeroColors.AccentActing
+        is AgentState.Thinking -> AeroColors.AccentThinking
+        is AgentState.Acting -> AeroColors.AccentActing
+        is AgentState.Guiding -> AeroColors.AccentListening
+        is AgentState.AwaitingConfirm -> AeroColors.AccentConfirm
+        is AgentState.SecurePaused, is AgentState.UserOverride -> AeroColors.AccentDanger
+        is AgentState.Idle -> AeroColors.AccentListening
+    }
+    val glowColor by animateColorAsState(
+        targetValue = targetGlowColor,
+        animationSpec = tween(360),
+        label = "ambient_glow_color",
+    )
+    val glowAlpha by animateFloatAsState(
+        targetValue = when {
+            isVoiceRecording -> (0.20f + micRms.coerceIn(0f, 1f) * 0.14f)
+            isRunning || state is AgentState.AwaitingConfirm -> 0.20f
+            state is AgentState.SecurePaused || state is AgentState.UserOverride -> 0.16f
+            else -> 0.06f
+        },
+        animationSpec = tween(280),
+        label = "ambient_glow_alpha",
+    )
+
+    val topDotColor = when {
+        isVoiceRecording -> AeroColors.AccentListening
+        state is AgentState.Thinking -> AeroColors.AccentThinking
+        state is AgentState.Acting -> AeroColors.AccentActing
+        state is AgentState.SecurePaused || state is AgentState.UserOverride -> AeroColors.AccentDanger
+        needsSetup -> AeroColors.AccentConfirm
+        else -> AeroColors.AccentActing
+    }
+
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(AeroColors.BgCanvas),
     ) {
-        // Sticky obsidian top bar with solid status-bar scrim so content never collides with clock.
+        // Subtle bottom radial ambient glow on pure #000000 obsidian canvas
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val radius = maxOf(size.width, size.height) * 0.62f
+            val center = Offset(size.width * 0.5f, size.height * 0.90f)
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        glowColor.copy(alpha = glowAlpha),
+                        glowColor.copy(alpha = glowAlpha * 0.25f),
+                        Color.Transparent,
+                    ),
+                    center = center,
+                    radius = radius,
+                ),
+                radius = radius,
+                center = center,
+            )
+        }
+
         Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .background(AeroColors.BgCanvas)
-                .statusBarsPadding(),
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding(),
         ) {
+            // Minimal Top Bar (56dp, 16dp horizontal padding)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -512,352 +604,411 @@ private fun AeroCockpitScreen(
                     .padding(horizontal = AeroSpace.Space16),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                AeroDeltaMark(size = 24.dp)
+                Box(
+                    modifier = Modifier.size(16.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(14.dp)
+                            .clip(CircleShape)
+                            .background(topDotColor.copy(alpha = 0.24f)),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(topDotColor),
+                    )
+                }
                 Spacer(Modifier.width(AeroSpace.Space8))
                 Text(
                     text = "AERO",
-                    style = AeroType.wordmark,
+                    style = AeroType.brandTrack,
                 )
+
                 Spacer(Modifier.weight(1f))
-                AeroStatusPill(snapshot = snapshot)
-                Spacer(Modifier.width(AeroSpace.Space8))
-                SettingsIconButton(
-                    showAttentionDot = needsAttention,
-                    onClick = { showEngineSheet = true },
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(AeroSpace.Space8),
+                ) {
+                    if (needsSetup) {
+                        val setupShape = RoundedCornerShape(999.dp)
+                        Box(
+                            modifier = Modifier
+                                .height(32.dp)
+                                .clip(setupShape)
+                                .background(AeroColors.AccentConfirm.copy(alpha = 0.14f))
+                                .border(1.dp, AeroColors.AccentConfirm.copy(alpha = 0.55f), setupShape)
+                                .clickable(role = Role.Button) { showSettingsSheet = true }
+                                .padding(horizontal = 12.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "Setup",
+                                style = AeroType.caption.copy(fontWeight = FontWeight.Bold),
+                                color = AeroColors.AccentConfirm,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+
+                    TopBarIconButton(
+                        icon = AeroIcons.History,
+                        description = "Activity",
+                        showDot = snapshot.steps.isNotEmpty(),
+                        dotColor = AeroColors.AccentActing,
+                        onClick = { showActivitySheet = true },
+                    )
+
+                    TopBarIconButton(
+                        icon = AeroIcons.Tune,
+                        description = "Engine & Setup",
+                        showDot = false,
+                        dotColor = AeroColors.AccentConfirm,
+                        onClick = { showSettingsSheet = true },
+                    )
+                }
+            }
+
+            // CENTER HERO STAGE (massive negative space, pure ambient focus)
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = AeroSpace.Space24),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                // Clickable Wake-Word Kicker Pill
+                WakeWordKickerPill(
+                    enabled = snapshot.wakeWordEnabled,
+                    wakeWordName = snapshot.wakeWordName,
+                    onClick = { showSettingsSheet = true },
+                )
+
+                Spacer(Modifier.height(AeroSpace.Space24))
+
+                // Bold Editorial Display Copy or Live Status Caption
+                if (state is AgentState.Idle) {
+                    Text(
+                        text = "say it once.",
+                        style = AeroType.heroDisplay,
+                        textAlign = TextAlign.Center,
+                    )
+                    Text(
+                        text = "done end to end.",
+                        style = AeroType.heroSub,
+                        textAlign = TextAlign.Center,
+                    )
+                } else {
+                    val stepChipText = buildStepChipLabel(snapshot)
+                    if (stepChipText != null) {
+                        val chipAccent = stateAccentColor(state)
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(AeroColors.BgSurface1)
+                                .border(1.dp, chipAccent.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = stepChipText,
+                                style = AeroType.mono.copy(fontSize = 10.sp),
+                                color = chipAccent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(Modifier.height(12.dp))
+                    }
+
+                    Text(
+                        text = liveStageCaption(state),
+                        style = AeroType.heroCaption,
+                        textAlign = TextAlign.Center,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                Spacer(Modifier.height(AeroSpace.Space32))
+
+                // ONE Single Centered Tactile Hero Orb (Zero duplicate Speak button!)
+                AeroHeroOrb(
+                    state = state,
+                    micRms = if (isVoiceRecording) micRms else 0f,
+                    onClick = {
+                        if (isRunning) {
+                            onStopOperator()
+                        } else {
+                            onSpeakToggle()
+                        }
+                    },
+                )
+
+                val orbMicroHint = when {
+                    isVoiceRecording -> "Tap to send"
+                    isRunning -> "Tap to stop"
+                    else -> null
+                }
+                if (orbMicroHint != null) {
+                    Spacer(Modifier.height(AeroSpace.Space8))
+                    Text(
+                        text = orbMicroHint,
+                        style = AeroType.caption,
+                        color = AeroColors.TextSubtle,
+                    )
+                }
+
+                // Conditional Inline Confirmation Card ONLY when AwaitingConfirm
+                val confirmRequest = (state as? AgentState.AwaitingConfirm)?.request
+                if (confirmRequest != null) {
+                    Spacer(Modifier.height(AeroSpace.Space24))
+                    InlineConfirmationCard(
+                        request = confirmRequest,
+                        onCancel = onCancelConfirm,
+                        onApprove = { onApproveConfirm(confirmRequest) },
+                    )
+                }
+            }
+
+            // SLEEK BOTTOM COMMAND DOCK (Quick Consumer Chips + CRED NeoPOP Plinth)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = AeroSpace.Space16)
+                    .padding(top = AeroSpace.Space8, bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(AeroSpace.Space8),
+                ) {
+                    CONSUMER_QUICK_CHIPS.forEach { sample ->
+                        val chipShape = RoundedCornerShape(999.dp)
+                        Box(
+                            modifier = Modifier
+                                .clip(chipShape)
+                                .background(AeroColors.BgSurface1)
+                                .border(1.dp, AeroColors.BorderSubtle, chipShape)
+                                .clickable { commandText = sample }
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            Text(
+                                text = sample,
+                                style = AeroType.caption,
+                                color = AeroColors.TextSecondary,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+
+                AeroNeoPopCommandBar(
+                    value = commandText,
+                    onValueChange = { commandText = it },
+                    onSubmit = {
+                        val trimmed = commandText.trim()
+                        if (trimmed.isNotEmpty()) {
+                            onSubmitCommand(trimmed)
+                            commandText = ""
+                        } else {
+                            onSubmitCommand("")
+                        }
+                    },
                 )
             }
-            HorizontalDivider(thickness = 1.dp, color = AeroColors.BorderSubtle)
         }
+    }
 
-        // Clean 2-tab shadcn switcher: Cockpit | Activity
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = AeroSpace.Space16, vertical = AeroSpace.Space8),
+    // MODAL SHEET 1: Activity Timeline
+    if (showActivitySheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showActivitySheet = false },
+            sheetState = sheetState,
+            modifier = Modifier.statusBarsPadding(),
+            containerColor = AeroColors.BgSurface1,
+            contentColor = AeroColors.TextPrimary,
+            shape = RoundedCornerShape(topStart = AeroRadius.RadiusXl, topEnd = AeroRadius.RadiusXl),
+            dragHandle = { SheetDragHandle() },
         ) {
-            AeroSegmentedControl(
-                items = listOf(
-                    CockpitTab.COCKPIT to "Cockpit",
-                    CockpitTab.ACTIVITY to "Activity",
-                ),
-                selected = selectedTab,
-                onSelect = { selectedTab = it },
-                badgeFor = { tab ->
-                    if (tab == CockpitTab.ACTIVITY && snapshot.steps.isNotEmpty()) {
-                        snapshot.steps.size.toString()
-                    } else {
-                        null
-                    }
-                },
-            )
+            ActivitySheetContent(steps = snapshot.steps)
         }
+    }
 
-        // Tab content
-        when (selectedTab) {
-            CockpitTab.COCKPIT -> CockpitTabContent(
+    // MODAL SHEET 2: Settings, Wake Word & Setup
+    if (showSettingsSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showSettingsSheet = false },
+            sheetState = sheetState,
+            modifier = Modifier.statusBarsPadding(),
+            containerColor = AeroColors.BgSurface1,
+            contentColor = AeroColors.TextPrimary,
+            shape = RoundedCornerShape(topStart = AeroRadius.RadiusXl, topEnd = AeroRadius.RadiusXl),
+            dragHandle = { SheetDragHandle() },
+        ) {
+            SettingsAndSetupSheetContent(
                 snapshot = snapshot,
-                micRms = micRms,
                 hasMic = hasMic,
-                onSpeakToggle = onSpeakToggle,
-                onStopOperator = onStopOperator,
-                onSubmitCommand = onSubmitCommand,
-                onSelectMode = onSelectMode,
+                configRevision = configRevision,
+                configStore = configStore,
+                onUpdateWakeWord = onUpdateWakeWord,
                 onOpenAccessibility = onOpenAccessibility,
                 onOpenAppInfo = onOpenAppInfo,
                 onToggleScreenCapture = onToggleScreenCapture,
                 onRequestMic = onRequestMic,
-                onOpenTestLab = onOpenTestLab,
-                onRunDryRun = onRunDryRun,
-                onOpenEngineSheet = { showEngineSheet = true },
-                onApproveConfirm = onApproveConfirm,
-                onCancelConfirm = onCancelConfirm,
-            )
-
-            CockpitTab.ACTIVITY -> ActivityTabContent(
-                steps = snapshot.steps,
-                onGoToCockpit = { selectedTab = CockpitTab.COCKPIT },
-            )
-        }
-    }
-
-    if (showEngineSheet) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
-            onDismissRequest = { showEngineSheet = false },
-            sheetState = sheetState,
-            containerColor = AeroColors.BgSurface1,
-            contentColor = AeroColors.TextPrimary,
-            shape = RoundedCornerShape(topStart = AeroRadius.RadiusXl, topEnd = AeroRadius.RadiusXl),
-            dragHandle = {
-                Box(
-                    modifier = Modifier
-                        .padding(vertical = 12.dp)
-                        .size(width = 36.dp, height = 4.dp)
-                        .clip(CircleShape)
-                        .background(AeroColors.BorderCrisp),
-                )
-            },
-        ) {
-            EngineSetupSheetContent(
-                activeModelId = snapshot.activeModelId,
-                configRevision = configRevision,
-                configStore = configStore,
+                onSelectMode = onSelectMode,
                 onSelectModel = onSelectModel,
                 onSelectStt = onSelectStt,
                 onSaveApiKey = onSaveApiKey,
                 onSaveGroqKey = onSaveGroqKey,
                 onTestConnection = onTestConnection,
+                onOpenTestLab = {
+                    showSettingsSheet = false
+                    onOpenTestLab()
+                },
+                onRunDryRun = {
+                    showSettingsSheet = false
+                    onRunDryRun()
+                },
             )
         }
     }
 }
 
 @Composable
-private fun SettingsIconButton(
-    showAttentionDot: Boolean,
+private fun SheetDragHandle() {
+    Box(
+        modifier = Modifier
+            .padding(vertical = 12.dp)
+            .size(width = 36.dp, height = 4.dp)
+            .clip(CircleShape)
+            .background(AeroColors.BorderCrisp),
+    )
+}
+
+@Composable
+private fun TopBarIconButton(
+    icon: ImageVector,
+    description: String,
+    showDot: Boolean,
+    dotColor: Color,
     onClick: () -> Unit,
 ) {
     val shape = RoundedCornerShape(AeroRadius.RadiusMd)
     Box(
         modifier = Modifier
-            .size(40.dp)
+            .size(36.dp)
             .clip(shape)
-            .background(AeroColors.BgSurface2)
+            .background(AeroColors.BgSurface1)
             .border(BorderStroke(1.dp, AeroColors.BorderSubtle), shape)
-            .semantics { contentDescription = "Engine & Setup" }
+            .semantics { contentDescription = description }
             .clickable(role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Icon(
-            imageVector = AeroIcons.Tune,
+            imageVector = icon,
             contentDescription = null,
             tint = AeroColors.TextPrimary,
-            modifier = Modifier.size(18.dp),
+            modifier = Modifier.size(17.dp),
         )
-        if (showAttentionDot) {
+        if (showDot) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(6.dp)
-                    .size(7.dp)
+                    .size(6.dp)
                     .clip(CircleShape)
-                    .background(AeroColors.AccentConfirm),
+                    .background(dotColor),
             )
         }
     }
 }
 
 @Composable
-private fun CockpitTabContent(
-    snapshot: SessionSnapshot,
-    micRms: Float,
-    hasMic: Boolean,
-    onSpeakToggle: () -> Unit,
-    onStopOperator: () -> Unit,
-    onSubmitCommand: (String) -> Unit,
-    onSelectMode: (ExecutionMode) -> Unit,
-    onOpenAccessibility: () -> Unit,
-    onOpenAppInfo: () -> Unit,
-    onToggleScreenCapture: () -> Unit,
-    onRequestMic: () -> Unit,
-    onOpenTestLab: () -> Unit,
-    onRunDryRun: () -> Unit,
-    onOpenEngineSheet: () -> Unit,
-    onApproveConfirm: (ConfirmRequest?) -> Unit,
-    onCancelConfirm: () -> Unit,
+private fun WakeWordKickerPill(
+    enabled: Boolean,
+    wakeWordName: String,
+    onClick: () -> Unit,
 ) {
-    var commandText by rememberSaveable { mutableStateOf("") }
-    var readinessExpanded by rememberSaveable { mutableStateOf(false) }
-    var restrictedHelpExpanded by rememberSaveable { mutableStateOf(false) }
+    val displayName = wakeWordName.trim().ifEmpty { ConfigStore.DEFAULT_WAKE_WORD }.uppercase(Locale.US)
+    val label = if (enabled) "SAY \"HEY $displayName\"" else "TAP OR ENABLE WAKE WORD"
+    val dotColor = if (enabled) AeroColors.AccentActing else AeroColors.TextSubtle
+    val borderColor = if (enabled) AeroColors.AccentActing.copy(alpha = 0.35f) else AeroColors.BorderSubtle
+    val shape = RoundedCornerShape(999.dp)
 
-    val scrollState = rememberScrollState()
-    val allArmed = snapshot.accessibilityConnected && snapshot.screenCaptureActive && hasMic
-
-    Column(
+    Row(
         modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(scrollState)
-            .padding(horizontal = AeroSpace.Space16)
-            .navigationBarsPadding()
-            .imePadding(),
-        verticalArrangement = Arrangement.spacedBy(AeroSpace.Space16),
+            .clip(shape)
+            .background(AeroColors.BgSurface1)
+            .border(1.dp, borderColor, shape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(AeroSpace.Space8),
     ) {
-        Spacer(Modifier.height(0.dp))
-
-        // 1. Conditional Inline Confirmation Card
-        val confirmRequest = (snapshot.state as? AgentState.AwaitingConfirm)?.request
-        if (confirmRequest != null) {
-            InlineConfirmationCard(
-                request = confirmRequest,
-                onCancel = onCancelConfirm,
-                onApprove = { onApproveConfirm(confirmRequest) },
-            )
-        }
-
-        // 2. Hero Voice Stage
-        HeroVoiceStageCard(
-            snapshot = snapshot,
-            micRms = micRms,
-            commandText = commandText,
-            onCommandChange = { commandText = it },
-            onSpeakToggle = onSpeakToggle,
-            onStopOperator = onStopOperator,
-            onSubmit = {
-                val cmd = commandText.trim()
-                if (cmd.isNotEmpty()) {
-                    onSubmitCommand(cmd)
-                    commandText = ""
-                } else {
-                    onSubmitCommand("")
-                }
-            },
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(dotColor),
         )
-
-        // 3. Execution Mode Segmented Control
-        Column(verticalArrangement = Arrangement.spacedBy(AeroSpace.Space8)) {
-            AeroSegmentedControl(
-                items = listOf(
-                    ExecutionMode.ACT to "Act",
-                    ExecutionMode.GUIDE to "Guide",
-                    ExecutionMode.DRY_RUN to "Dry-Run",
-                ),
-                selected = snapshot.mode,
-                onSelect = onSelectMode,
-            )
-            Text(
-                text = when (snapshot.mode) {
-                    ExecutionMode.ACT -> "Executes taps, typing, and multi-step workflows autonomously."
-                    ExecutionMode.GUIDE -> "Highlights the target button on screen without tapping."
-                    ExecutionMode.DRY_RUN -> "Previews planned actions with zero screen touches."
-                },
-                style = AeroType.caption,
-                modifier = Modifier.padding(horizontal = AeroSpace.Space4),
-            )
-        }
-
-        // 4. Smart Readiness Strip
-        SmartReadinessStrip(
-            allArmed = allArmed,
-            expanded = !allArmed || readinessExpanded,
-            restrictedHelpExpanded = restrictedHelpExpanded,
-            accessibilityConnected = snapshot.accessibilityConnected,
-            screenCaptureActive = snapshot.screenCaptureActive,
-            hasMic = hasMic,
-            onToggleExpanded = { readinessExpanded = !readinessExpanded },
-            onToggleRestrictedHelp = { restrictedHelpExpanded = !restrictedHelpExpanded },
-            onOpenAccessibility = onOpenAccessibility,
-            onOpenAppInfo = onOpenAppInfo,
-            onToggleScreenCapture = onToggleScreenCapture,
-            onRequestMic = onRequestMic,
+        Text(
+            text = label,
+            style = AeroType.mono.copy(fontSize = 10.5.sp),
+            color = if (enabled) AeroColors.TextPrimary else AeroColors.TextSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
-
-        // 5. Compact 2-Column Metric & Engine Strip
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(AeroSpace.Space8),
-        ) {
-            val metrics = snapshot.lastMetrics
-            AeroCard(
-                modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(AeroSpace.Space16),
-            ) {
-                Text(text = "LAST LATENCY", style = AeroType.kicker)
-                Spacer(Modifier.height(AeroSpace.Space8))
-                Text(
-                    text = if (metrics != null) "${formatInteger(metrics.totalMs)} ms" else "—",
-                    style = AeroType.monoValue,
-                    maxLines = 1,
-                )
-                Spacer(Modifier.height(AeroSpace.Space8))
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(AeroRadius.RadiusSm))
-                        .background(
-                            if (metrics != null) AeroColors.AccentNeoLime.copy(alpha = 0.14f)
-                            else AeroColors.BgSurface2,
-                        )
-                        .border(
-                            width = 1.dp,
-                            color = if (metrics != null) AeroColors.AccentNeoLime.copy(alpha = 0.4f)
-                            else AeroColors.BorderSubtle,
-                            shape = RoundedCornerShape(AeroRadius.RadiusSm),
-                        )
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                ) {
-                    Text(
-                        text = (metrics?.route ?: "STANDBY").uppercase(Locale.US),
-                        style = AeroType.mono.copy(fontSize = 10.sp),
-                        color = if (metrics != null) AeroColors.AccentNeoLime else AeroColors.TextMuted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            val modelSpec = OpenCodeGoModels.specFor(snapshot.activeModelId)
-            AeroCard(
-                modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(AeroSpace.Space16),
-                onClick = onOpenEngineSheet,
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(text = "BRAIN & VOICE", style = AeroType.kicker)
-                    Icon(
-                        imageVector = AeroIcons.Tune,
-                        contentDescription = null,
-                        tint = AeroColors.TextMuted,
-                        modifier = Modifier.size(14.dp),
-                    )
-                }
-                Spacer(Modifier.height(AeroSpace.Space8))
-                Text(
-                    text = modelSpec?.shortName ?: "DeepSeek Flash",
-                    style = AeroType.sectionTitle.copy(fontSize = 15.sp),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(Modifier.height(AeroSpace.Space8))
-                Text(
-                    text = snapshot.activeSttLabel,
-                    style = AeroType.caption,
-                    color = AeroColors.TextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-
-        // 6. Secondary Action Row: Test Lab + 1-Tap Dry-Run
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(AeroSpace.Space8),
-        ) {
-            AeroNeoPopButton(
-                text = "TEST LAB",
-                onClick = onOpenTestLab,
-                variant = NeoPopVariant.OBSIDIAN,
-                icon = AeroIcons.Science,
-                height = AeroSpace.TouchTarget,
-                modifier = Modifier.weight(1f),
-                contentDescriptionText = "Open Test Lab",
-            )
-            AeroNeoPopButton(
-                text = "1-TAP DRY-RUN",
-                onClick = onRunDryRun,
-                variant = NeoPopVariant.OBSIDIAN,
-                icon = Icons.Rounded.PlayArrow,
-                height = AeroSpace.TouchTarget,
-                modifier = Modifier.weight(1f),
-                contentDescriptionText = "Try 1-Tap Dry-Run Preview",
-            )
-        }
-
-        Spacer(Modifier.height(AeroSpace.Space24))
     }
+}
+
+private fun buildStepChipLabel(snapshot: SessionSnapshot): String? {
+    val st = snapshot.state
+    val modelShort = OpenCodeGoModels.specFor(snapshot.activeModelId)
+        ?.shortName
+        ?.uppercase(Locale.US)
+        ?: "CLOUD"
+    return when (st) {
+        is AgentState.Thinking -> {
+            if (st.maxSteps > 1) "STEP ${st.stepIndex} OF ${st.maxSteps} · $modelShort"
+            else "THINKING · $modelShort"
+        }
+
+        is AgentState.Acting -> {
+            if (st.maxSteps > 1) "STEP ${st.stepIndex} OF ${st.maxSteps} · ACTING"
+            else "ACTING"
+        }
+
+        is AgentState.Guiding -> "GUIDE MODE"
+        is AgentState.Listening -> if (st.isMicActive) "LISTENING" else null
+        is AgentState.AwaitingConfirm -> "CONFIRMATION REQUIRED"
+        is AgentState.SecurePaused -> "PRIVACY PAUSE"
+        is AgentState.UserOverride -> "PAUSED"
+        is AgentState.Idle -> null
+    }
+}
+
+private fun liveStageCaption(state: AgentState): String = when (state) {
+    is AgentState.Idle -> ""
+    is AgentState.Listening -> state.caption.ifBlank {
+        if (state.isMicActive) "Listening..." else "Done."
+    }
+
+    is AgentState.Thinking -> state.caption.ifBlank { "Planning next step..." }
+    is AgentState.Acting -> state.caption.ifBlank { "Executing on screen..." }
+    is AgentState.Guiding -> state.caption.ifBlank { "Tap ${state.label}" }
+    is AgentState.AwaitingConfirm -> state.request.summaryTitle
+    is AgentState.SecurePaused -> state.reason
+    is AgentState.UserOverride -> "Paused — ${state.reason}"
 }
 
 @Composable
@@ -867,9 +1018,10 @@ private fun InlineConfirmationCard(
     onApprove: () -> Unit,
 ) {
     AeroCard(
-        backgroundColor = Color(0xFF1C1610),
+        backgroundColor = AeroColors.BgSurface1,
         borderColor = AeroColors.AccentConfirm,
         contentPadding = PaddingValues(AeroSpace.Space16),
+        modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -944,447 +1096,639 @@ private fun InlineConfirmationCard(
                 onClick = onCancel,
                 variant = NeoPopVariant.OBSIDIAN,
                 height = AeroSpace.TouchTarget,
-                modifier = Modifier.weight(0.85f),
+                modifier = Modifier.weight(0.9f),
                 contentDescriptionText = "Cancel",
             )
             AeroNeoPopButton(
-                text = "VERIFY & APPROVE",
+                text = "APPROVE",
                 onClick = onApprove,
                 variant = NeoPopVariant.EMERALD,
                 height = AeroSpace.TouchTarget,
-                modifier = Modifier.weight(1.15f),
-                contentDescriptionText = "Verify & Approve",
+                modifier = Modifier.weight(1.1f),
+                contentDescriptionText = "Approve",
             )
         }
     }
 }
 
 @Composable
-private fun HeroVoiceStageCard(
-    snapshot: SessionSnapshot,
-    micRms: Float,
-    commandText: String,
-    onCommandChange: (String) -> Unit,
-    onSpeakToggle: () -> Unit,
-    onStopOperator: () -> Unit,
-    onSubmit: () -> Unit,
-) {
-    val state = snapshot.state
-    val isVoiceRecording = (state as? AgentState.Listening)?.isMicActive == true
-    val isRunning = state is AgentState.Thinking ||
-        state is AgentState.Acting ||
-        state is AgentState.Guiding
-
-    val activeStep = when (state) {
-        is AgentState.Thinking -> state.stepIndex to state.maxSteps
-        is AgentState.Acting -> state.stepIndex to state.maxSteps
-        else -> snapshot.currentStepIndex to snapshot.maxSteps
-    }
-    val showStepChip = (isRunning && activeStep.second > 0) ||
-        (snapshot.maxSteps > 1 && snapshot.currentStepIndex > 0)
-
-    val stageCaption = when (state) {
-        is AgentState.Idle -> {
-            if (snapshot.accessibilityConnected) {
-                "Tap the orb or speak a single or multi-step request."
-            } else {
-                "Enable Assistant Control below to arm hands-free control."
-            }
-        }
-
-        is AgentState.Listening -> state.caption.ifBlank {
-            if (state.isMicActive) "Listening — tap again to send" else "Ready — tap Speak or type a command."
-        }
-        is AgentState.Thinking -> state.caption.ifBlank { "Planning next step..." }
-        is AgentState.Acting -> state.caption.ifBlank { "Executing action on screen..." }
-        is AgentState.Guiding -> state.caption.ifBlank { "Tap highlighted target: ${state.label}" }
-        is AgentState.AwaitingConfirm -> state.request.summaryTitle
-        is AgentState.SecurePaused -> state.reason
-        is AgentState.UserOverride -> "Operator paused — ${state.reason}"
-    }
-
-    AeroCard(
-        contentPadding = PaddingValues(horizontal = AeroSpace.Space16, vertical = AeroSpace.Space24),
-    ) {
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            if (showStepChip) {
-                val accent = stateAccentColor(state)
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(AeroColors.BgSurface2)
-                        .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(999.dp))
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(AeroSpace.Space8),
-                ) {
-                    Text(
-                        text = "STEP ${activeStep.first.coerceAtLeast(1)} OF ${activeStep.second.coerceAtLeast(1)}",
-                        style = AeroType.mono,
-                        color = accent,
-                    )
-                    val goal = snapshot.activeGoal
-                    if (!goal.isNullOrBlank()) {
-                        Text(
-                            text = goal,
-                            style = AeroType.caption,
-                            color = AeroColors.TextPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                Spacer(Modifier.height(AeroSpace.Space16))
-            }
-
-            // Centered 80dp Voice Orb + 12-bar reactive waveform
-            AeroReactiveOrb(
-                state = state,
-                micRms = if (isVoiceRecording) micRms else 0f,
-                onClick = {
-                    if (isRunning) {
-                        onStopOperator()
-                    } else {
-                        onSpeakToggle()
-                    }
-                },
-            )
-
-            Spacer(Modifier.height(AeroSpace.Space16))
-
-            Text(
-                text = stageCaption,
-                style = AeroType.body,
-                color = if (state is AgentState.Idle) AeroColors.TextSecondary else AeroColors.TextPrimary,
-                textAlign = TextAlign.Center,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = AeroSpace.Space8),
-            )
-
-            Spacer(Modifier.height(AeroSpace.Space24))
-
-            // Primary tactile NeoPOP CTA
-            when {
-                isVoiceRecording -> AeroNeoPopButton(
-                    text = "SEND VOICE",
-                    onClick = onSpeakToggle,
-                    variant = NeoPopVariant.PRIMARY,
-                    icon = Icons.AutoMirrored.Rounded.Send,
-                    height = 52.dp,
-                    modifier = Modifier.fillMaxWidth(),
-                    contentDescriptionText = "Send Voice",
-                )
-
-                isRunning -> AeroNeoPopButton(
-                    text = "STOP OPERATOR",
-                    onClick = onStopOperator,
-                    variant = NeoPopVariant.DANGER,
-                    icon = AeroIcons.Stop,
-                    height = 52.dp,
-                    modifier = Modifier.fillMaxWidth(),
-                    contentDescriptionText = "Stop Operator",
-                )
-
-                else -> AeroNeoPopButton(
-                    text = "SPEAK",
-                    onClick = onSpeakToggle,
-                    variant = NeoPopVariant.PRIMARY,
-                    icon = AeroIcons.Mic,
-                    height = 52.dp,
-                    modifier = Modifier.fillMaxWidth(),
-                    contentDescriptionText = "Speak",
-                )
-            }
-
-            Spacer(Modifier.height(AeroSpace.Space16))
-
-            // Recessed #0A0A0C command input well with inline Send icon button
-            var inputFocused by remember { mutableStateOf(false) }
-            val inputShape = RoundedCornerShape(AeroRadius.RadiusMd)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(AeroSpace.TouchTarget)
-                    .clip(inputShape)
-                    .background(AeroColors.BgInput)
-                    .border(
-                        width = 1.dp,
-                        color = if (inputFocused) AeroColors.BorderCrisp else AeroColors.BorderSubtle,
-                        shape = inputShape,
-                    )
-                    .padding(start = 12.dp, end = AeroSpace.Space4),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(
-                    modifier = Modifier.weight(1f),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    if (commandText.isEmpty()) {
-                        Text(
-                            text = "Ask AERO anything — even multi-step...",
-                            style = AeroType.body,
-                            color = AeroColors.TextMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    BasicTextField(
-                        value = commandText,
-                        onValueChange = onCommandChange,
-                        singleLine = true,
-                        textStyle = AeroType.body.copy(color = AeroColors.TextPrimary),
-                        cursorBrush = SolidColor(AeroColors.AccentListening),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                        keyboardActions = KeyboardActions(onSend = { onSubmit() }),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .onFocusChanged { inputFocused = it.isFocused },
-                    )
-                }
-
-                Spacer(Modifier.width(AeroSpace.Space4))
-
-                val sendActive = commandText.isNotBlank()
-                Box(
-                    modifier = Modifier
-                        .size(40.dp)
-                        .clip(RoundedCornerShape(AeroRadius.RadiusSm))
-                        .background(if (sendActive) AeroColors.PrimaryFill else AeroColors.BgSurface2)
-                        .semantics { contentDescription = "Run" }
-                        .clickable(role = Role.Button, onClick = onSubmit),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.Send,
-                        contentDescription = null,
-                        tint = if (sendActive) AeroColors.PrimaryOnFill else AeroColors.TextMuted,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(AeroSpace.Space8))
-
-            // Horizontal scrollable multi-step suggestion chips
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(AeroSpace.Space8),
-            ) {
-                SUGGESTION_CHIPS.forEach { sample ->
-                    val chipShape = RoundedCornerShape(999.dp)
-                    Box(
-                        modifier = Modifier
-                            .clip(chipShape)
-                            .background(AeroColors.BgSurface2)
-                            .border(1.dp, AeroColors.BorderSubtle, chipShape)
-                            .clickable { onCommandChange(sample) }
-                            .padding(horizontal = 12.dp, vertical = 7.dp),
-                    ) {
-                        Text(
-                            text = sample,
-                            style = AeroType.caption,
-                            color = AeroColors.TextSecondary,
-                            maxLines = 1,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun SmartReadinessStrip(
-    allArmed: Boolean,
-    expanded: Boolean,
-    restrictedHelpExpanded: Boolean,
-    accessibilityConnected: Boolean,
-    screenCaptureActive: Boolean,
-    hasMic: Boolean,
-    onToggleExpanded: () -> Unit,
-    onToggleRestrictedHelp: () -> Unit,
-    onOpenAccessibility: () -> Unit,
-    onOpenAppInfo: () -> Unit,
-    onToggleScreenCapture: () -> Unit,
-    onRequestMic: () -> Unit,
-) {
-    if (allArmed && !expanded) {
-        val barShape = RoundedCornerShape(AeroRadius.RadiusLg)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(AeroSpace.TouchTarget)
-                .clip(barShape)
-                .background(AeroColors.BgSurface1)
-                .border(
-                    width = 1.dp,
-                    color = AeroColors.AccentActing.copy(alpha = 0.45f),
-                    shape = barShape,
-                )
-                .clickable(onClick = onToggleExpanded)
-                .padding(horizontal = AeroSpace.Space16),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(8.dp)
-                    .clip(CircleShape)
-                    .background(AeroColors.AccentActing),
-            )
-            Spacer(Modifier.width(AeroSpace.Space8))
-            Text(
-                text = "ALL SYSTEMS ARMED · A11Y · VISION · MIC",
-                style = AeroType.mono,
-                color = AeroColors.TextPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Icon(
-                imageVector = Icons.Rounded.KeyboardArrowDown,
-                contentDescription = "Expand system readiness",
-                tint = AeroColors.TextSecondary,
-                modifier = Modifier.size(18.dp),
-            )
-        }
-        return
-    }
-
-    AeroCard(
-        borderColor = if (allArmed) AeroColors.AccentActing.copy(alpha = 0.4f) else AeroColors.BorderSubtle,
-        contentPadding = PaddingValues(AeroSpace.Space16),
+private fun ActivitySheetContent(steps: List<StepLogEntry>) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = AeroSpace.Space16)
+            .navigationBarsPadding(),
+        verticalArrangement = Arrangement.spacedBy(AeroSpace.Space8),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text(
-                text = if (allArmed) "ALL SYSTEMS ARMED" else "SYSTEM READINESS",
-                style = AeroType.kicker,
-                color = if (allArmed) AeroColors.AccentActing else AeroColors.TextMuted,
-            )
-            if (allArmed) {
-                Icon(
-                    imageVector = Icons.Rounded.KeyboardArrowUp,
-                    contentDescription = "Collapse system readiness",
-                    tint = AeroColors.TextSecondary,
-                    modifier = Modifier
-                        .size(20.dp)
-                        .clickable(onClick = onToggleExpanded),
-                )
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(text = "ACTIVITY TIMELINE", style = AeroType.kicker)
+                Text(text = "Executed Actions", style = AeroType.sectionTitle.copy(fontSize = 18.sp))
             }
+            Text(
+                text = "${steps.size} STEPS",
+                style = AeroType.mono,
+                color = AeroColors.TextSecondary,
+            )
         }
-
-        Spacer(Modifier.height(AeroSpace.Space16))
-
-        // Row 1: Assistant Control (Accessibility)
-        ReadinessChecklistRow(
-            title = "Assistant Control",
-            subtitle = "Reads buttons & renders floating overlay",
-            statusLabel = if (accessibilityConnected) "ON" else "OFF",
-            isReady = accessibilityConnected,
-            actionText = if (accessibilityConnected) "Manage" else "Enable",
-            onAction = onOpenAccessibility,
-        )
 
         Spacer(Modifier.height(AeroSpace.Space8))
 
-        // Collapsible Restricted Settings Help Accordion
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(AeroRadius.RadiusSm))
-                .clickable(onClick = onToggleRestrictedHelp)
-                .padding(vertical = AeroSpace.Space4),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = "Restricted Settings Help",
-                style = AeroType.caption.copy(fontWeight = FontWeight.SemiBold),
-                color = AeroColors.AccentListening,
-                modifier = Modifier.weight(1f),
-            )
-            Icon(
-                imageVector = if (restrictedHelpExpanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
-                contentDescription = null,
-                tint = AeroColors.AccentListening,
-                modifier = Modifier.size(16.dp),
-            )
-        }
-
-        AnimatedVisibility(visible = restrictedHelpExpanded) {
-            Column(
+        if (steps.isEmpty()) {
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = AeroSpace.Space8)
-                    .clip(RoundedCornerShape(AeroRadius.RadiusMd))
-                    .background(AeroColors.BgInput)
-                    .border(1.dp, AeroColors.BorderSubtle, RoundedCornerShape(AeroRadius.RadiusMd))
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(AeroSpace.Space8),
+                    .clip(RoundedCornerShape(AeroRadius.RadiusLg))
+                    .background(AeroColors.BgSurface2)
+                    .border(1.dp, AeroColors.BorderSubtle, RoundedCornerShape(AeroRadius.RadiusLg))
+                    .padding(AeroSpace.Space24),
+                contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    text = "If Android grays out AERO in Accessibility:\n" +
-                        "1. Tap Open App Info below.\n" +
-                        "2. Tap the 3-dot menu (⋮) in the top-right corner.\n" +
-                        "3. Tap Allow restricted settings, then enable AERO.",
-                    style = AeroType.caption,
-                    color = AeroColors.TextSecondary,
-                )
-                CompactActionButton(
-                    label = "Open App Info",
-                    emphasized = false,
-                    onClick = onOpenAppInfo,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(
+                        imageVector = AeroIcons.History,
+                        contentDescription = null,
+                        tint = AeroColors.TextMuted,
+                        modifier = Modifier.size(24.dp),
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = "No actions yet",
+                        style = AeroType.sectionTitle,
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(Modifier.height(AeroSpace.Space4))
+                    Text(
+                        text = "Speak or type a command to see every step and latency here.",
+                        style = AeroType.caption,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
+        } else {
+            steps.reversed().forEach { step ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(AeroRadius.RadiusMd))
+                        .background(AeroColors.BgSurface2)
+                        .border(1.dp, AeroColors.BorderSubtle, RoundedCornerShape(AeroRadius.RadiusMd))
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .padding(top = 6.dp)
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (step.succeeded) AeroColors.AccentActing else AeroColors.AccentDanger,
+                            ),
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = step.summary,
+                            style = AeroType.body,
+                            color = if (step.succeeded) AeroColors.TextPrimary else Color(0xFFFCA5A5),
+                        )
+                        Spacer(Modifier.height(AeroSpace.Space8))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(AeroRadius.RadiusSm))
+                                    .background(AeroColors.BgSurface1)
+                                    .border(1.dp, AeroColors.BorderSubtle, RoundedCornerShape(AeroRadius.RadiusSm))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    text = step.routeBadge.uppercase(Locale.US),
+                                    style = AeroType.mono.copy(fontSize = 10.sp),
+                                    color = AeroColors.TextSecondary,
+                                )
+                            }
+                            Text(
+                                text = "${formatInteger(step.latencyMs)} ms",
+                                style = AeroType.mono,
+                                color = AeroColors.TextMuted,
+                            )
+                        }
+                    }
+                }
             }
         }
 
-        HorizontalDivider(
-            modifier = Modifier.padding(vertical = 12.dp),
-            thickness = 1.dp,
-            color = AeroColors.BorderSubtle,
-        )
-
-        // Row 2: Screen Vision (MediaProjection)
-        ReadinessChecklistRow(
-            title = "Screen Vision",
-            subtitle = "Lets Cloud AI inspect icons & visual layouts",
-            statusLabel = if (screenCaptureActive) "ACTIVE" else "OFF",
-            isReady = screenCaptureActive,
-            actionText = if (screenCaptureActive) "Stop" else "Start",
-            onAction = onToggleScreenCapture,
-        )
-
-        HorizontalDivider(
-            modifier = Modifier.padding(vertical = 12.dp),
-            thickness = 1.dp,
-            color = AeroColors.BorderSubtle,
-        )
-
-        // Row 3: Microphone
-        ReadinessChecklistRow(
-            title = "Microphone",
-            subtitle = "Hands-free voice commands & cloud STT",
-            statusLabel = if (hasMic) "READY" else "NEEDED",
-            isReady = hasMic,
-            actionText = if (hasMic) "Ready" else "Allow",
-            onAction = onRequestMic,
-        )
+        Spacer(Modifier.height(AeroSpace.Space24))
     }
 }
 
 @Composable
-private fun ReadinessChecklistRow(
+private fun SettingsAndSetupSheetContent(
+    snapshot: SessionSnapshot,
+    hasMic: Boolean,
+    configRevision: Int,
+    configStore: ConfigStore,
+    onUpdateWakeWord: (Boolean, String) -> Unit,
+    onOpenAccessibility: () -> Unit,
+    onOpenAppInfo: () -> Unit,
+    onToggleScreenCapture: () -> Unit,
+    onRequestMic: () -> Unit,
+    onSelectMode: (ExecutionMode) -> Unit,
+    onSelectModel: (String) -> Unit,
+    onSelectStt: (SttBackend) -> Unit,
+    onSaveApiKey: (String) -> Unit,
+    onSaveGroqKey: (String) -> Unit,
+    onTestConnection: suspend () -> Result<Pair<String, Long>>,
+    onOpenTestLab: () -> Unit,
+    onRunDryRun: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val currentStt = remember(configRevision) { configStore.sttBackend }
+    val hasOverride = remember(configRevision) { configStore.hasUserApiKeyOverride }
+    val hasBundled = remember(configRevision) { configStore.hasBundledApiKey }
+    val hasGroqKey = remember(configRevision) { configStore.groqApiKey.isNotBlank() }
+
+    var wakeNameDraft by remember(snapshot.wakeWordName) { mutableStateOf(snapshot.wakeWordName) }
+    var restrictedHelpExpanded by rememberSaveable { mutableStateOf(false) }
+    var apiKeyDraft by remember { mutableStateOf("") }
+    var groqKeyDraft by remember { mutableStateOf("") }
+    var showGroqOverride by remember { mutableStateOf(false) }
+    var testingConnection by remember { mutableStateOf(false) }
+    var connectionResult by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+
+    val previewWakeName = wakeNameDraft.trim().ifEmpty { ConfigStore.DEFAULT_WAKE_WORD }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = AeroSpace.Space16)
+            .navigationBarsPadding()
+            .imePadding(),
+        verticalArrangement = Arrangement.spacedBy(AeroSpace.Space16),
+    ) {
+        // SECTION 1: HANDS-FREE WAKE WORD (Top & Center)
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(text = "HANDS-FREE WAKE WORD", style = AeroType.kicker)
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(AeroRadius.RadiusMd))
+                    .background(AeroColors.BgSurface2)
+                    .border(
+                        width = 1.dp,
+                        color = if (snapshot.wakeWordEnabled) {
+                            AeroColors.AccentActing.copy(alpha = 0.45f)
+                        } else {
+                            AeroColors.BorderSubtle
+                        },
+                        shape = RoundedCornerShape(AeroRadius.RadiusMd),
+                    )
+                    .clickable {
+                        onUpdateWakeWord(!snapshot.wakeWordEnabled, previewWakeName)
+                    }
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Hands-Free Activation",
+                        style = AeroType.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = AeroColors.TextPrimary,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "Say 'Hey $previewWakeName' from any screen",
+                        style = AeroType.caption,
+                        color = if (snapshot.wakeWordEnabled) AeroColors.AccentActing else AeroColors.TextSecondary,
+                    )
+                }
+                Spacer(Modifier.width(AeroSpace.Space8))
+                Switch(
+                    checked = snapshot.wakeWordEnabled,
+                    onCheckedChange = { enabled ->
+                        onUpdateWakeWord(enabled, previewWakeName)
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = AeroColors.PrimaryOnFill,
+                        checkedTrackColor = AeroColors.AccentActing,
+                        uncheckedThumbColor = AeroColors.TextPrimary,
+                        uncheckedTrackColor = AeroColors.BgSurface1,
+                        uncheckedBorderColor = AeroColors.BorderCrisp,
+                    ),
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(AeroSpace.Space8),
+            ) {
+                val inputShape = RoundedCornerShape(AeroRadius.RadiusMd)
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(AeroSpace.TouchTarget)
+                        .clip(inputShape)
+                        .background(AeroColors.BgInput)
+                        .border(1.dp, AeroColors.BorderSubtle, inputShape)
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    if (wakeNameDraft.isEmpty()) {
+                        Text(
+                            text = "Call me... (e.g. Aero, Jarvis, Nova)",
+                            style = AeroType.caption,
+                            color = AeroColors.TextMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    BasicTextField(
+                        value = wakeNameDraft,
+                        onValueChange = { wakeNameDraft = it.take(24) },
+                        singleLine = true,
+                        textStyle = AeroType.body.copy(color = AeroColors.TextPrimary),
+                        cursorBrush = SolidColor(AeroColors.AccentListening),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(
+                            onDone = { onUpdateWakeWord(snapshot.wakeWordEnabled, previewWakeName) },
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                AeroNeoPopButton(
+                    text = "SAVE",
+                    onClick = { onUpdateWakeWord(snapshot.wakeWordEnabled, previewWakeName) },
+                    variant = NeoPopVariant.PRIMARY,
+                    height = 45.dp,
+                    modifier = Modifier.width(96.dp),
+                    contentDescriptionText = "Save Wake Word",
+                )
+            }
+        }
+
+        HorizontalDivider(thickness = 1.dp, color = AeroColors.BorderSubtle)
+
+        // SECTION 2: SYSTEM SETUP
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(text = "SYSTEM SETUP", style = AeroType.kicker)
+
+            SetupRow(
+                title = "Assistant Control",
+                subtitle = "Reads UI & powers the Dynamic Island",
+                statusLabel = if (snapshot.accessibilityConnected) "ON" else "OFF",
+                isReady = snapshot.accessibilityConnected,
+                actionText = if (snapshot.accessibilityConnected) "Manage" else "Enable",
+                onAction = onOpenAccessibility,
+            )
+
+            // Collapsible Restricted Settings Help Accordion
+            Column {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(AeroRadius.RadiusSm))
+                        .clickable { restrictedHelpExpanded = !restrictedHelpExpanded }
+                        .padding(vertical = AeroSpace.Space4),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Restricted Settings Help",
+                        style = AeroType.caption.copy(fontWeight = FontWeight.SemiBold),
+                        color = AeroColors.AccentListening,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(
+                        imageVector = if (restrictedHelpExpanded) {
+                            Icons.Rounded.KeyboardArrowUp
+                        } else {
+                            Icons.Rounded.KeyboardArrowDown
+                        },
+                        contentDescription = null,
+                        tint = AeroColors.AccentListening,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+
+                AnimatedVisibility(visible = restrictedHelpExpanded) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = AeroSpace.Space8)
+                            .clip(RoundedCornerShape(AeroRadius.RadiusMd))
+                            .background(AeroColors.BgInput)
+                            .border(1.dp, AeroColors.BorderSubtle, RoundedCornerShape(AeroRadius.RadiusMd))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(AeroSpace.Space8),
+                    ) {
+                        Text(
+                            text = "If Android grays out AERO in Accessibility:\n" +
+                                "1. Tap Open App Info below.\n" +
+                                "2. Tap the 3-dot menu (⋮) in the top-right corner.\n" +
+                                "3. Tap Allow restricted settings, then enable AERO.",
+                            style = AeroType.caption,
+                            color = AeroColors.TextSecondary,
+                        )
+                        CompactActionButton(
+                            label = "Open App Info",
+                            emphasized = false,
+                            onClick = onOpenAppInfo,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+
+            SetupRow(
+                title = "Screen Vision",
+                subtitle = "Lets Cloud AI inspect icons & visual layouts",
+                statusLabel = if (snapshot.screenCaptureActive) "ACTIVE" else "OFF",
+                isReady = snapshot.screenCaptureActive,
+                actionText = if (snapshot.screenCaptureActive) "Stop" else "Start",
+                onAction = onToggleScreenCapture,
+            )
+
+            SetupRow(
+                title = "Microphone",
+                subtitle = "Voice commands & hands-free wake word",
+                statusLabel = if (hasMic) "READY" else "NEEDED",
+                isReady = hasMic,
+                actionText = if (hasMic) "Ready" else "Allow",
+                onAction = onRequestMic,
+            )
+        }
+
+        HorizontalDivider(thickness = 1.dp, color = AeroColors.BorderSubtle)
+
+        // SECTION 3: EXECUTION MODE
+        Column(verticalArrangement = Arrangement.spacedBy(AeroSpace.Space8)) {
+            Text(text = "EXECUTION MODE", style = AeroType.kicker)
+            AeroSegmentedControl(
+                items = listOf(
+                    ExecutionMode.ACT to "Act",
+                    ExecutionMode.GUIDE to "Guide",
+                    ExecutionMode.DRY_RUN to "Dry-Run",
+                ),
+                selected = snapshot.mode,
+                onSelect = onSelectMode,
+            )
+            Text(
+                text = when (snapshot.mode) {
+                    ExecutionMode.ACT -> "Executes taps, typing, and multi-step flows end to end."
+                    ExecutionMode.GUIDE -> "Highlights targets on screen without tapping."
+                    ExecutionMode.DRY_RUN -> "Previews planned actions with zero screen touches."
+                },
+                style = AeroType.caption,
+                color = AeroColors.TextSecondary,
+            )
+        }
+
+        HorizontalDivider(thickness = 1.dp, color = AeroColors.BorderSubtle)
+
+        // SECTION 4: BRAIN, VOICE & KEYS
+        Column(verticalArrangement = Arrangement.spacedBy(AeroSpace.Space8)) {
+            Text(text = "CLOUD VISION BRAIN", style = AeroType.kicker)
+            OpenCodeGoModels.catalog.chunked(2).forEach { pair ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(AeroSpace.Space8),
+                ) {
+                    pair.forEach { spec ->
+                        val selected = spec.id == snapshot.activeModelId
+                        val tileShape = RoundedCornerShape(AeroRadius.RadiusMd)
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(tileShape)
+                                .background(if (selected) AeroColors.PrimaryFill else AeroColors.BgSurface2)
+                                .border(
+                                    width = 1.dp,
+                                    color = if (selected) AeroColors.PrimaryFill else AeroColors.BorderSubtle,
+                                    shape = tileShape,
+                                )
+                                .clickable { onSelectModel(spec.id) }
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = spec.shortName,
+                                    style = AeroType.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = if (selected) AeroColors.PrimaryOnFill else AeroColors.TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (selected) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        tint = AeroColors.PrimaryOnFill,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = spec.displayName,
+                                style = AeroType.caption.copy(fontSize = 11.sp),
+                                color = if (selected) AeroColors.PrimaryOnFill.copy(alpha = 0.72f) else AeroColors.TextMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+            val selectedSpec = OpenCodeGoModels.specFor(snapshot.activeModelId)
+            Text(
+                text = selectedSpec?.roleHint ?: "Vision & tool model",
+                style = AeroType.caption,
+                color = AeroColors.TextSecondary,
+            )
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(AeroSpace.Space8)) {
+            Text(text = "VOICE SPEECH-TO-TEXT", style = AeroType.kicker)
+            AeroSegmentedControl(
+                items = SttBackend.entries.map { it to it.shortLabel },
+                selected = currentStt,
+                onSelect = onSelectStt,
+            )
+            Text(
+                text = when (currentStt) {
+                    SttBackend.AUTO_CLOUD_AUDIO -> "Cloud audio transcription powered by your OpenCode Go key."
+                    SttBackend.GROQ_WHISPER -> "Whisper Large v3 Turbo via Groq API (optional key below)."
+                    SttBackend.DEVICE_OFFLINE -> "On-device Android speech recognizer with zero cloud upload."
+                },
+                style = AeroType.caption,
+                color = AeroColors.TextSecondary,
+            )
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(AeroSpace.Space8)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(text = "OPENCODE GO API KEY", style = AeroType.kicker)
+                val (statusText, statusColor) = when {
+                    hasOverride -> "Custom key active ✓" to AeroColors.AccentActing
+                    hasBundled -> "Loaded from local config ✓" to AeroColors.AccentActing
+                    else -> "API key needed" to AeroColors.AccentConfirm
+                }
+                Text(
+                    text = statusText,
+                    style = AeroType.caption.copy(fontWeight = FontWeight.SemiBold),
+                    color = statusColor,
+                )
+            }
+
+            MaskedKeyInputRow(
+                value = apiKeyDraft,
+                onValueChange = { apiKeyDraft = it },
+                placeholder = "Paste custom key (blank for local)",
+                onSave = {
+                    onSaveApiKey(apiKeyDraft)
+                    apiKeyDraft = ""
+                },
+            )
+
+            AeroNeoPopButton(
+                text = if (testingConnection) "TESTING CONNECTION..." else "TEST CONNECTION",
+                onClick = {
+                    if (!testingConnection) {
+                        testingConnection = true
+                        connectionResult = null
+                        scope.launch {
+                            val res = onTestConnection()
+                            testingConnection = false
+                            connectionResult = res.fold(
+                                onSuccess = { (label, ms) ->
+                                    true to "Connected in ${formatInteger(ms)} ms ✓ ($label)"
+                                },
+                                onFailure = { err ->
+                                    false to "Failed: ${err.message ?: "Check key & internet"}"
+                                },
+                            )
+                        }
+                    }
+                },
+                variant = NeoPopVariant.PRIMARY,
+                height = AeroSpace.TouchTarget,
+                enabled = !testingConnection,
+                modifier = Modifier.fillMaxWidth(),
+                contentDescriptionText = "Test Connection",
+            )
+
+            connectionResult?.let { (ok, message) ->
+                Text(
+                    text = message,
+                    style = AeroType.mono.copy(fontSize = 12.sp),
+                    color = if (ok) AeroColors.AccentActing else AeroColors.AccentDanger,
+                )
+            }
+        }
+
+        val groqVisible = currentStt == SttBackend.GROQ_WHISPER || showGroqOverride
+        Column(verticalArrangement = Arrangement.spacedBy(AeroSpace.Space8)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { showGroqOverride = !showGroqOverride },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(text = "GROQ WHISPER KEY (OPTIONAL)", style = AeroType.kicker)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = if (hasGroqKey) "Saved ✓" else "Optional",
+                        style = AeroType.caption,
+                        color = if (hasGroqKey) AeroColors.AccentActing else AeroColors.TextMuted,
+                    )
+                    if (currentStt != SttBackend.GROQ_WHISPER) {
+                        Icon(
+                            imageVector = if (groqVisible) {
+                                Icons.Rounded.KeyboardArrowUp
+                            } else {
+                                Icons.Rounded.KeyboardArrowDown
+                            },
+                            contentDescription = null,
+                            tint = AeroColors.TextMuted,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = groqVisible) {
+                MaskedKeyInputRow(
+                    value = groqKeyDraft,
+                    onValueChange = { groqKeyDraft = it },
+                    placeholder = "gsk_... (blank to clear)",
+                    onSave = {
+                        onSaveGroqKey(groqKeyDraft)
+                        groqKeyDraft = ""
+                    },
+                )
+            }
+        }
+
+        HorizontalDivider(thickness = 1.dp, color = AeroColors.BorderSubtle)
+
+        // Subtle Developer Footer Row: Open Test Lab + 1-Tap Dry-Run
+        Column(verticalArrangement = Arrangement.spacedBy(AeroSpace.Space8)) {
+            Text(text = "DEVELOPER TOOLS", style = AeroType.kicker)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(AeroSpace.Space8),
+            ) {
+                AeroNeoPopButton(
+                    text = "OPEN TEST LAB",
+                    onClick = onOpenTestLab,
+                    variant = NeoPopVariant.OBSIDIAN,
+                    icon = AeroIcons.Science,
+                    height = 44.dp,
+                    modifier = Modifier.weight(1f),
+                    contentDescriptionText = "Open Test Lab",
+                )
+                AeroNeoPopButton(
+                    text = "1-TAP DRY-RUN",
+                    onClick = onRunDryRun,
+                    variant = NeoPopVariant.OBSIDIAN,
+                    icon = Icons.Rounded.PlayArrow,
+                    height = 44.dp,
+                    modifier = Modifier.weight(1f),
+                    contentDescriptionText = "1-Tap Dry-Run",
+                )
+            }
+        }
+
+        Spacer(Modifier.height(AeroSpace.Space24))
+    }
+}
+
+@Composable
+private fun SetupRow(
     title: String,
     subtitle: String,
     statusLabel: String,
@@ -1456,412 +1800,6 @@ private fun CompactActionButton(
             color = if (emphasized) AeroColors.PrimaryOnFill else AeroColors.TextPrimary,
             maxLines = 1,
         )
-    }
-}
-
-@Composable
-private fun ActivityTabContent(
-    steps: List<StepLogEntry>,
-    onGoToCockpit: () -> Unit,
-) {
-    val scrollState = rememberScrollState()
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(scrollState)
-            .padding(horizontal = AeroSpace.Space16)
-            .navigationBarsPadding(),
-        verticalArrangement = Arrangement.spacedBy(AeroSpace.Space8),
-    ) {
-        Spacer(Modifier.height(AeroSpace.Space8))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(text = "EXECUTION TIMELINE", style = AeroType.kicker)
-            Text(
-                text = "${steps.size} STEPS",
-                style = AeroType.mono,
-                color = AeroColors.TextSecondary,
-            )
-        }
-
-        Spacer(Modifier.height(AeroSpace.Space4))
-
-        if (steps.isEmpty()) {
-            AeroCard(
-                contentPadding = PaddingValues(AeroSpace.Space24),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clip(CircleShape)
-                            .background(AeroColors.BgSurface2)
-                            .border(1.dp, AeroColors.BorderSubtle, CircleShape),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = AeroIcons.History,
-                            contentDescription = null,
-                            tint = AeroColors.TextMuted,
-                            modifier = Modifier.size(22.dp),
-                        )
-                    }
-                    Spacer(Modifier.height(AeroSpace.Space16))
-                    Text(
-                        text = "No operator activity yet",
-                        style = AeroType.sectionTitle,
-                        textAlign = TextAlign.Center,
-                    )
-                    Spacer(Modifier.height(AeroSpace.Space8))
-                    Text(
-                        text = "Speak a request, submit a multi-step command, or run 1-Tap Dry-Run from the Cockpit.",
-                        style = AeroType.caption,
-                        textAlign = TextAlign.Center,
-                    )
-                    Spacer(Modifier.height(AeroSpace.Space16))
-                    AeroNeoPopButton(
-                        text = "RETURN TO COCKPIT",
-                        onClick = onGoToCockpit,
-                        variant = NeoPopVariant.OBSIDIAN,
-                        height = AeroSpace.TouchTarget,
-                    )
-                }
-            }
-        } else {
-            steps.reversed().forEach { step ->
-                AeroCard(
-                    contentPadding = PaddingValues(14.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.Top,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .padding(top = 6.dp)
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (step.succeeded) AeroColors.AccentActing else AeroColors.AccentDanger,
-                                ),
-                        )
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = step.summary,
-                                style = AeroType.body,
-                                color = if (step.succeeded) AeroColors.TextPrimary else Color(0xFFFCA5A5),
-                            )
-                            Spacer(Modifier.height(AeroSpace.Space8))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(AeroSpace.Space8),
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(AeroRadius.RadiusSm))
-                                            .background(AeroColors.BgSurface2)
-                                            .border(
-                                                1.dp,
-                                                AeroColors.BorderSubtle,
-                                                RoundedCornerShape(AeroRadius.RadiusSm),
-                                            )
-                                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                                    ) {
-                                        Text(
-                                            text = step.routeBadge.uppercase(Locale.US),
-                                            style = AeroType.mono.copy(fontSize = 10.sp),
-                                            color = AeroColors.TextSecondary,
-                                        )
-                                    }
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(AeroRadius.RadiusSm))
-                                            .background(
-                                                if (step.succeeded) AeroColors.AccentActing.copy(alpha = 0.14f)
-                                                else AeroColors.AccentDanger.copy(alpha = 0.16f),
-                                            )
-                                            .border(
-                                                1.dp,
-                                                if (step.succeeded) AeroColors.AccentActing.copy(alpha = 0.45f)
-                                                else AeroColors.AccentDanger.copy(alpha = 0.45f),
-                                                RoundedCornerShape(AeroRadius.RadiusSm),
-                                            )
-                                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                                    ) {
-                                        Text(
-                                            text = if (step.succeeded) "OK" else "FAILED",
-                                            style = AeroType.mono.copy(fontSize = 10.sp),
-                                            color = if (step.succeeded) AeroColors.AccentActing else AeroColors.AccentDanger,
-                                        )
-                                    }
-                                }
-                                Text(
-                                    text = "${formatInteger(step.latencyMs)} ms",
-                                    style = AeroType.mono,
-                                    color = AeroColors.TextMuted,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Spacer(Modifier.height(AeroSpace.Space24))
-    }
-}
-
-@Composable
-private fun EngineSetupSheetContent(
-    activeModelId: String,
-    configRevision: Int,
-    configStore: ConfigStore,
-    onSelectModel: (String) -> Unit,
-    onSelectStt: (SttBackend) -> Unit,
-    onSaveApiKey: (String) -> Unit,
-    onSaveGroqKey: (String) -> Unit,
-    onTestConnection: suspend () -> Result<Pair<String, Long>>,
-) {
-    val scope = rememberCoroutineScope()
-    val currentStt = remember(configRevision) { configStore.sttBackend }
-    val hasOverride = remember(configRevision) { configStore.hasUserApiKeyOverride }
-    val hasBundled = remember(configRevision) { configStore.hasBundledApiKey }
-    val hasGroqKey = remember(configRevision) { configStore.groqApiKey.isNotBlank() }
-
-    var apiKeyDraft by remember { mutableStateOf("") }
-    var groqKeyDraft by remember { mutableStateOf("") }
-    var showGroqOverride by remember { mutableStateOf(false) }
-    var testingConnection by remember { mutableStateOf(false) }
-    var connectionResult by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = AeroSpace.Space16)
-            .navigationBarsPadding()
-            .imePadding(),
-        verticalArrangement = Arrangement.spacedBy(AeroSpace.Space16),
-    ) {
-        Column(verticalArrangement = Arrangement.spacedBy(AeroSpace.Space4)) {
-            Text(text = "ENGINE & SETUP", style = AeroType.kicker)
-            Text(text = "Brain, Voice & Cloud Keys", style = AeroType.sectionTitle.copy(fontSize = 18.sp))
-        }
-
-        // 1. Brain Model 2x2 Grid
-        Column(verticalArrangement = Arrangement.spacedBy(AeroSpace.Space8)) {
-            Text(text = "CLOUD VISION BRAIN", style = AeroType.kicker)
-            OpenCodeGoModels.catalog.chunked(2).forEach { pair ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(AeroSpace.Space8),
-                ) {
-                    pair.forEach { spec ->
-                        val selected = spec.id == activeModelId
-                        val tileShape = RoundedCornerShape(AeroRadius.RadiusMd)
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(tileShape)
-                                .background(if (selected) AeroColors.PrimaryFill else AeroColors.BgSurface2)
-                                .border(
-                                    width = 1.dp,
-                                    color = if (selected) AeroColors.PrimaryFill else AeroColors.BorderSubtle,
-                                    shape = tileShape,
-                                )
-                                .clickable { onSelectModel(spec.id) }
-                                .padding(horizontal = 12.dp, vertical = 12.dp),
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Text(
-                                    text = spec.shortName,
-                                    style = AeroType.bodyMedium.copy(fontWeight = FontWeight.Bold),
-                                    color = if (selected) AeroColors.PrimaryOnFill else AeroColors.TextPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                if (selected) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Check,
-                                        contentDescription = null,
-                                        tint = AeroColors.PrimaryOnFill,
-                                        modifier = Modifier.size(15.dp),
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                text = spec.displayName,
-                                style = AeroType.caption.copy(fontSize = 11.sp),
-                                color = if (selected) AeroColors.PrimaryOnFill.copy(alpha = 0.72f) else AeroColors.TextMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
-            }
-            val selectedSpec = OpenCodeGoModels.specFor(activeModelId)
-            Text(
-                text = selectedSpec?.roleHint ?: "Vision & tool model",
-                style = AeroType.caption,
-                color = AeroColors.TextSecondary,
-            )
-        }
-
-        HorizontalDivider(thickness = 1.dp, color = AeroColors.BorderSubtle)
-
-        // 2. Voice STT Selector
-        Column(verticalArrangement = Arrangement.spacedBy(AeroSpace.Space8)) {
-            Text(text = "VOICE SPEECH-TO-TEXT", style = AeroType.kicker)
-            AeroSegmentedControl(
-                items = SttBackend.entries.map { it to it.shortLabel },
-                selected = currentStt,
-                onSelect = onSelectStt,
-            )
-            Text(
-                text = when (currentStt) {
-                    SttBackend.AUTO_CLOUD_AUDIO -> "Cloud audio transcription powered by your OpenCode Go key."
-                    SttBackend.GROQ_WHISPER -> "Whisper Large v3 Turbo via Groq API (optional key below)."
-                    SttBackend.DEVICE_OFFLINE -> "On-device Android speech recognizer with zero cloud upload."
-                },
-                style = AeroType.caption,
-                color = AeroColors.TextSecondary,
-            )
-        }
-
-        HorizontalDivider(thickness = 1.dp, color = AeroColors.BorderSubtle)
-
-        // 3. OpenCode Go API Key + Test Connection
-        Column(verticalArrangement = Arrangement.spacedBy(AeroSpace.Space8)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(text = "OPENCODE GO API KEY", style = AeroType.kicker)
-                val (statusText, statusColor) = when {
-                    hasOverride -> "Custom API key active ✓" to AeroColors.AccentActing
-                    hasBundled -> "Key loaded from local config ✓" to AeroColors.AccentActing
-                    else -> "API key needed" to AeroColors.AccentConfirm
-                }
-                Text(
-                    text = statusText,
-                    style = AeroType.caption.copy(fontWeight = FontWeight.SemiBold),
-                    color = statusColor,
-                )
-            }
-
-            MaskedKeyInputRow(
-                value = apiKeyDraft,
-                onValueChange = { apiKeyDraft = it },
-                placeholder = "Paste custom key (leave blank for local)",
-                onSave = {
-                    onSaveApiKey(apiKeyDraft)
-                    apiKeyDraft = ""
-                },
-            )
-
-            AeroNeoPopButton(
-                text = if (testingConnection) "TESTING CONNECTION..." else "TEST CONNECTION",
-                onClick = {
-                    if (!testingConnection) {
-                        testingConnection = true
-                        connectionResult = null
-                        scope.launch {
-                            val res = onTestConnection()
-                            testingConnection = false
-                            connectionResult = res.fold(
-                                onSuccess = { (label, ms) ->
-                                    true to "Connected in ${formatInteger(ms)} ms ✓ ($label)"
-                                },
-                                onFailure = { err ->
-                                    false to "Failed: ${err.message ?: "Check key & internet"}"
-                                },
-                            )
-                        }
-                    }
-                },
-                variant = NeoPopVariant.PRIMARY,
-                height = AeroSpace.TouchTarget,
-                enabled = !testingConnection,
-                modifier = Modifier.fillMaxWidth(),
-                contentDescriptionText = "Test Connection",
-            )
-
-            connectionResult?.let { (ok, message) ->
-                Text(
-                    text = message,
-                    style = AeroType.mono.copy(fontSize = 12.sp),
-                    color = if (ok) AeroColors.AccentActing else AeroColors.AccentDanger,
-                )
-            }
-        }
-
-        // 4. Optional Groq Whisper Key
-        val groqVisible = currentStt == SttBackend.GROQ_WHISPER || showGroqOverride
-        Column(verticalArrangement = Arrangement.spacedBy(AeroSpace.Space8)) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { showGroqOverride = !showGroqOverride },
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(text = "GROQ WHISPER KEY (OPTIONAL)", style = AeroType.kicker)
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(
-                        text = if (hasGroqKey) "Saved ✓" else "Optional",
-                        style = AeroType.caption,
-                        color = if (hasGroqKey) AeroColors.AccentActing else AeroColors.TextMuted,
-                    )
-                    if (currentStt != SttBackend.GROQ_WHISPER) {
-                        Icon(
-                            imageVector = if (groqVisible) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
-                            contentDescription = null,
-                            tint = AeroColors.TextMuted,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                }
-            }
-
-            AnimatedVisibility(visible = groqVisible) {
-                MaskedKeyInputRow(
-                    value = groqKeyDraft,
-                    onValueChange = { groqKeyDraft = it },
-                    placeholder = "gsk_... (leave blank to clear)",
-                    onSave = {
-                        onSaveGroqKey(groqKeyDraft)
-                        groqKeyDraft = ""
-                    },
-                )
-            }
-        }
-
-        Spacer(Modifier.height(AeroSpace.Space24))
     }
 }
 
@@ -1939,9 +1877,8 @@ private fun MaskedKeyInputRow(
 private fun formatInteger(value: Long): String =
     NumberFormat.getIntegerInstance(Locale.US).format(value)
 
-private val SUGGESTION_CHIPS = listOf(
-    "Open Test Lab & Dark Theme off",
-    "Open Settings & Display",
-    "Open Maps coffee",
-    "Scroll down",
+private val CONSUMER_QUICK_CHIPS = listOf(
+    "Play lo-fi on YouTube",
+    "Open Display settings",
+    "Find coffee nearby",
 )
