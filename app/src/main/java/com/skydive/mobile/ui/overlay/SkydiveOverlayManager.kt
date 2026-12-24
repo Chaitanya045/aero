@@ -28,6 +28,7 @@ import com.skydive.mobile.core.model.OverlayRenderer
 import com.skydive.mobile.core.model.SessionSnapshot
 import com.skydive.mobile.core.model.StepLogEntry
 import com.skydive.mobile.core.model.UiRect
+import com.skydive.mobile.ui.MainActivity
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
@@ -90,11 +91,16 @@ class SkydiveOverlayManager(
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                    WindowManager.LayoutParams.FLAG_SECURE,
                 PixelFormat.TRANSLUCENT,
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    @Suppress("DEPRECATION")
                     layoutInDisplayCutoutMode =
                         WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
                 }
@@ -120,7 +126,8 @@ class SkydiveOverlayManager(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_SECURE,
                 PixelFormat.TRANSLUCENT,
             ).apply {
                 gravity = Gravity.TOP or Gravity.END
@@ -211,7 +218,7 @@ class SkydiveOverlayManager(
 
         val targetMode = when (snapshot.state) {
             is AgentState.Idle -> ChromeMode.IDLE_HANDLE
-            is AgentState.AwaitingConfirm -> ChromeMode.CONFIRM_CARD
+            is AgentState.AwaitingConfirm -> if (MainActivity.isForeground) ChromeMode.NONE else ChromeMode.CONFIRM_CARD
             is AgentState.SecurePaused -> ChromeMode.SECURE_BANNER
             is AgentState.Listening,
             is AgentState.Thinking,
@@ -225,9 +232,16 @@ class SkydiveOverlayManager(
             stepsDrawerExpanded = false
         }
 
-        // Preserve the draggable idle handle instance across no-op idle snapshot updates.
-        if (currentMode == ChromeMode.IDLE_HANDLE && targetMode == ChromeMode.IDLE_HANDLE && container.childCount > 0) {
+        // Preserve idle handle and secure banner instances across redundant snapshot updates.
+        if ((currentMode == ChromeMode.IDLE_HANDLE && targetMode == ChromeMode.IDLE_HANDLE ||
+                currentMode == ChromeMode.SECURE_BANNER && targetMode == ChromeMode.SECURE_BANNER) &&
+            container.childCount > 0
+        ) {
             container.post { refreshInteractiveBounds() }
+            return
+        }
+        if (currentMode == ChromeMode.NONE && targetMode == ChromeMode.NONE && container.childCount == 0) {
+            interactiveBoundsRef.set(emptyList())
             return
         }
 
@@ -268,7 +282,9 @@ class SkydiveOverlayManager(
                 container.addView(buildSecureBannerView(ctx))
             }
 
-            ChromeMode.NONE -> Unit
+            ChromeMode.NONE -> {
+                interactiveBoundsRef.set(emptyList())
+            }
         }
 
         currentMode = targetMode

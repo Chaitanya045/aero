@@ -14,6 +14,7 @@ import com.skydive.mobile.core.model.UiRect
 import com.skydive.mobile.core.router.LocalCommandRouter
 import com.skydive.mobile.core.router.SafetyDecision
 import com.skydive.mobile.core.router.SafetyGate
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -81,9 +82,11 @@ class AgentSessionController(
         }
     }
 
-    fun wakeListening() {
+    fun wakeListening(caption: String = "Listening...") {
         pendingConfirmContext = null
-        _snapshot.update { it.copy(state = AgentState.Listening("Listening...")) }
+        _snapshot.update {
+            it.copy(state = AgentState.Listening(caption.ifBlank { "Listening..." }))
+        }
     }
 
     fun collapseToIdle() {
@@ -138,6 +141,8 @@ class AgentSessionController(
             return Job().apply { complete() }
         }
 
+        generationCounter.incrementAndGet()
+        activeJob?.cancel()
         val job = scope.launch {
             pipelineMutex.withLock {
                 processUserCommandLocked(trimmed, allowOwnPackage)
@@ -185,7 +190,25 @@ class AgentSessionController(
                 }
 
                 val t4Start = clockMs()
-                val result = driver.executeAction(actualAction)
+                val result = try {
+                    driver.executeAction(actualAction)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    if (gen == generationCounter.get()) {
+                        recoverFromError(
+                            command = ctx.command,
+                            routeBadge = "${ctx.routeBadge}·CONFIRMED",
+                            throwable = t,
+                            t0Ms = ctx.t0Ms,
+                            t1Ms = ctx.t1Ms,
+                            t2Ms = ctx.t2Ms,
+                            t3Ms = ctx.t3Ms,
+                            costUsd = ctx.costUsd,
+                        )
+                    }
+                    return@withLock
+                }
                 val t4Ms = if (result.dispatchMs > 0L) result.dispatchMs else (clockMs() - t4Start).coerceAtLeast(0L)
 
                 if (gen != generationCounter.get()) return@withLock
@@ -225,6 +248,7 @@ class AgentSessionController(
     private suspend fun processUserCommandLocked(command: String, allowOwnPackage: Boolean) {
         val gen = generationCounter.incrementAndGet()
         pendingConfirmContext = null
+        driver.clearOverlays()
         val mode = _snapshot.value.mode
 
         _snapshot.update {
@@ -233,7 +257,22 @@ class AgentSessionController(
 
         // T0: Observe lightweight accessibility tree first.
         val t0Start = clockMs()
-        var screen = driver.captureSnapshot(includeScreenshot = false)
+        var screen = try {
+            driver.captureSnapshot(includeScreenshot = false)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val failT0Ms = (clockMs() - t0Start).coerceAtLeast(0L)
+            if (gen == generationCounter.get()) {
+                recoverFromError(
+                    command = command,
+                    routeBadge = "OBSERVE",
+                    throwable = t,
+                    t0Ms = failT0Ms,
+                )
+            }
+            return
+        }
         var t0Ms = (clockMs() - t0Start).coerceAtLeast(0L)
         if (gen != generationCounter.get()) return
 
@@ -273,7 +312,22 @@ class AgentSessionController(
             }
 
             val t0ImgStart = clockMs()
-            screen = driver.captureSnapshot(includeScreenshot = true)
+            screen = try {
+                driver.captureSnapshot(includeScreenshot = true)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                t0Ms += (clockMs() - t0ImgStart).coerceAtLeast(0L)
+                if (gen == generationCounter.get()) {
+                    recoverFromError(
+                        command = command,
+                        routeBadge = "OBSERVE",
+                        throwable = t,
+                        t0Ms = t0Ms,
+                    )
+                }
+                return
+            }
             t0Ms += (clockMs() - t0ImgStart).coerceAtLeast(0L)
             if (gen != generationCounter.get()) return
 
@@ -513,7 +567,25 @@ class AgentSessionController(
 
                 // T4: Dispatch to device driver.
                 val t4Start = clockMs()
-                val result = driver.executeAction(action)
+                val result = try {
+                    driver.executeAction(action)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    if (gen == generationCounter.get()) {
+                        recoverFromError(
+                            command = command,
+                            routeBadge = routeBadge,
+                            throwable = t,
+                            t0Ms = t0Ms,
+                            t1Ms = t1Ms,
+                            t2Ms = t2Ms,
+                            t3Ms = t3Ms,
+                            costUsd = costUsd,
+                        )
+                    }
+                    return
+                }
                 val t4Ms = if (result.dispatchMs > 0L) result.dispatchMs else (clockMs() - t4Start).coerceAtLeast(0L)
 
                 if (gen != generationCounter.get()) return
@@ -655,6 +727,36 @@ class AgentSessionController(
                 estimatedHourlyCostUsd = hourlyEstimate,
             )
         }
+    }
+
+    private fun recoverFromError(
+        command: String,
+        routeBadge: String,
+        throwable: Throwable,
+        t0Ms: Long = 0L,
+        t1Ms: Long = 0L,
+        t2Ms: Long = 0L,
+        t3Ms: Long = 0L,
+        costUsd: Double = 0.0,
+    ) {
+        val detail = throwable.message?.takeIf { it.isNotBlank() }
+            ?: throwable::class.java.simpleName.ifBlank { "unknown error" }
+        val message = "Recovered from error: $detail"
+        runCatching { driver.clearOverlays() }
+        recordStepAndMetrics(
+            command = command,
+            routeBadge = "$routeBadge·ERROR",
+            summary = message,
+            t0Ms = t0Ms,
+            t1Ms = t1Ms,
+            t2Ms = t2Ms,
+            t3Ms = t3Ms,
+            t4Ms = 0L,
+            t5Ms = 0L,
+            costUsd = costUsd,
+            succeeded = false,
+        )
+        _snapshot.update { it.copy(state = AgentState.Listening(message)) }
     }
 
     private fun recordHistory(item: String) {

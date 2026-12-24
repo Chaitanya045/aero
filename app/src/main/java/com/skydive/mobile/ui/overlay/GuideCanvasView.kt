@@ -9,6 +9,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.util.TypedValue
 import android.view.View
 import android.view.animation.LinearInterpolator
 import com.skydive.mobile.core.model.AgentState
@@ -38,7 +39,6 @@ class GuideCanvasView(context: Context) : View(context) {
     )
 
     private val density = resources.displayMetrics.density
-    private val scaledDensity = resources.displayMetrics.scaledDensity
 
     private var currentState: AgentState = AgentState.Idle
     private var guideAnnotation: GuideAnnotation? = null
@@ -364,8 +364,11 @@ class GuideCanvasView(context: Context) : View(context) {
         canvas.drawRoundRect(targetRect, boxRadius, boxRadius, dryRunFillPaint)
         canvas.drawRoundRect(targetRect, boxRadius, boxRadius, dryRunStrokePaint)
 
-        val badgeText = if (preview.label.isNotBlank()) {
-            "Dry-Run · 0 taps · ${preview.label.take(28)}"
+        val cleanLabel = preview.label
+            .replace(DRY_RUN_PREFIX_REGEX, "")
+            .trim()
+        val badgeText = if (cleanLabel.isNotBlank()) {
+            "Dry-Run · 0 taps · ${cleanLabel.take(28)}"
         } else {
             "Dry-Run · 0 taps"
         }
@@ -409,9 +412,11 @@ class GuideCanvasView(context: Context) : View(context) {
     }
 
     private fun dp(value: Float): Float = value * density
-    private fun sp(value: Float): Float = value * scaledDensity
+    private fun sp(value: Float): Float =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, value, resources.displayMetrics)
 
     companion object {
+        private val DRY_RUN_PREFIX_REGEX = Regex("^\\[DRY RUN]\\s*", RegexOption.IGNORE_CASE)
         private val COLOR_LISTENING_CYAN = Color.parseColor("#22D3EE")
         private val COLOR_THINKING_VIOLET = Color.parseColor("#A78BFA")
         private val COLOR_ACTING_EMERALD = Color.parseColor("#10B981")

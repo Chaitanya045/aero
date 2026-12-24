@@ -29,6 +29,9 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -79,6 +82,7 @@ class MainActivity : AppCompatActivity() {
     private var sideloadExpanded = false
     private var lastSnapshot: SessionSnapshot = SessionSnapshot()
     private var lastBiometricPromptId: String? = null
+    private var activeConfirmDialog: AlertDialog? = null
     private var pendingVoiceAfterMicGrant = false
 
     private val screenCaptureLauncher = registerForActivityResult(
@@ -120,6 +124,10 @@ class MainActivity : AppCompatActivity() {
         fallbackConfigStore = host?.configStore ?: ConfigStore(this)
 
         setContentView(buildRootLayout())
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
         requestNotificationsIfNeeded()
 
         val activeHost = host
@@ -143,9 +151,21 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        isForeground = true
         updateMicRow()
         updateApiKeyStatus()
         host?.refreshSystemStatus()
+    }
+
+    override fun onPause() {
+        isForeground = false
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        activeConfirmDialog?.dismiss()
+        activeConfirmDialog = null
+        super.onDestroy()
     }
 
     private fun configStore(): ConfigStore = host?.configStore ?: fallbackConfigStore
@@ -155,9 +175,13 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(COLOR_BG)
             isFillViewport = true
         }
+        val baseLeft = dp(18)
+        val baseTop = dp(22)
+        val baseRight = dp(18)
+        val baseBottom = dp(36)
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(22), dp(18), dp(36))
+            setPadding(baseLeft, baseTop, baseRight, baseBottom)
         }
 
         content.addView(buildHeader())
@@ -168,6 +192,18 @@ class MainActivity : AppCompatActivity() {
         content.addView(buildSpeedAndActivityCard())
 
         scroll.addView(content)
+        ViewCompat.setOnApplyWindowInsetsListener(scroll) { _, windowInsets ->
+            val insets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
+            )
+            content.setPadding(
+                baseLeft + insets.left,
+                baseTop + insets.top,
+                baseRight + insets.right,
+                baseBottom + insets.bottom,
+            )
+            windowInsets
+        }
         return scroll
     }
 
@@ -798,6 +834,8 @@ class MainActivity : AppCompatActivity() {
         } else {
             inlineConfirmBanner.visibility = View.GONE
             lastBiometricPromptId = null
+            activeConfirmDialog?.dismiss()
+            activeConfirmDialog = null
         }
     }
 
@@ -814,11 +852,22 @@ class MainActivity : AppCompatActivity() {
                     request.fields.forEach { (k, v) -> append("$k: $v\n") }
                 }
             }.trim()
-            AlertDialog.Builder(this)
+            activeConfirmDialog?.dismiss()
+            activeConfirmDialog = AlertDialog.Builder(this)
                 .setTitle("Confirm ${request.appLabel}")
                 .setMessage(body)
-                .setPositiveButton("Approve") { _, _ -> host?.approvePendingConfirm() }
-                .setNegativeButton("Cancel") { _, _ -> host?.cancelPendingConfirm() }
+                .setPositiveButton("Approve") { _, _ ->
+                    activeConfirmDialog = null
+                    host?.approvePendingConfirm()
+                }
+                .setNegativeButton("Cancel") { _, _ ->
+                    activeConfirmDialog = null
+                    host?.cancelPendingConfirm()
+                }
+                .setOnCancelListener {
+                    activeConfirmDialog = null
+                    host?.cancelPendingConfirm()
+                }
                 .show()
             return
         }
@@ -1130,6 +1179,9 @@ class MainActivity : AppCompatActivity() {
     private data class Quad(val a: String, val b: String, val c: String, val d: String)
 
     companion object {
+        @Volatile
+        var isForeground: Boolean = false
+
         private val COLOR_BG = Color.parseColor("#0B101B")
         private val COLOR_CARD_BG = Color.parseColor("#141C2B")
         private val COLOR_CARD_BORDER = Color.parseColor("#24314A")

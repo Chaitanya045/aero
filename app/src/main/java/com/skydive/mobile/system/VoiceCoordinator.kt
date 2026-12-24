@@ -16,6 +16,7 @@ import android.speech.tts.UtteranceProgressListener
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Pluggable speech-to-text boundary so Android SpeechRecognizer can be swapped
@@ -55,6 +56,7 @@ class AndroidSpeechRecognizerEngine(
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val listeningFlag = AtomicBoolean(false)
+    private val listenGeneration = AtomicLong(0L)
     private var recognizer: SpeechRecognizer? = null
 
     override val isListening: Boolean
@@ -65,7 +67,10 @@ class AndroidSpeechRecognizerEngine(
         onFinal: (String) -> Unit,
         onError: (String) -> Unit,
     ) {
+        val generation = listenGeneration.incrementAndGet()
         runOnMain {
+            if (listenGeneration.get() != generation) return@runOnMain
+
             if (!SpeechRecognizer.isRecognitionAvailable(context)) {
                 listeningFlag.set(false)
                 onError("Speech recognition service unavailable on this device")
@@ -81,17 +86,19 @@ class AndroidSpeechRecognizerEngine(
                 override fun onBeginningOfSpeech() = Unit
                 override fun onRmsChanged(rmsdB: Float) = Unit
                 override fun onBufferReceived(buffer: ByteArray?) = Unit
-                override fun onEndOfSpeech() {
-                    listeningFlag.set(false)
-                }
+                override fun onEndOfSpeech() = Unit
 
                 override fun onError(error: Int) {
-                    listeningFlag.set(false)
+                    if (listenGeneration.get() != generation || !listeningFlag.compareAndSet(true, false)) {
+                        return
+                    }
                     onError("SpeechRecognizer error ($error)")
                 }
 
                 override fun onResults(results: Bundle?) {
-                    listeningFlag.set(false)
+                    if (listenGeneration.get() != generation || !listeningFlag.compareAndSet(true, false)) {
+                        return
+                    }
                     val text = results
                         ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.firstOrNull()
@@ -105,6 +112,9 @@ class AndroidSpeechRecognizerEngine(
                 }
 
                 override fun onPartialResults(partialResults: Bundle?) {
+                    if (listenGeneration.get() != generation || !listeningFlag.get()) {
+                        return
+                    }
                     val partial = partialResults
                         ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.firstOrNull()
@@ -129,22 +139,25 @@ class AndroidSpeechRecognizerEngine(
             runCatching {
                 sr.startListening(intent)
             }.onFailure { err ->
-                listeningFlag.set(false)
-                onError(err.message ?: "Failed to start listening")
+                if (listenGeneration.get() == generation && listeningFlag.compareAndSet(true, false)) {
+                    onError(err.message ?: "Failed to start listening")
+                }
             }
         }
     }
 
     override fun stopListening() {
+        listenGeneration.incrementAndGet()
+        listeningFlag.set(false)
         runOnMain {
-            listeningFlag.set(false)
-            runCatching { recognizer?.stopListening() }
+            runCatching { recognizer?.cancel() }
         }
     }
 
     override fun release() {
+        listenGeneration.incrementAndGet()
+        listeningFlag.set(false)
         runOnMain {
-            listeningFlag.set(false)
             runCatching {
                 recognizer?.cancel()
                 recognizer?.destroy()
@@ -180,9 +193,13 @@ class VoiceCoordinator(
     private val ttsReady = AtomicBoolean(false)
     private val speaking = AtomicBoolean(false)
     private val released = AtomicBoolean(false)
+    private val ttsLock = Any()
 
     @Volatile
     private var pendingUtterance: Pair<String, (() -> Unit)?>? = null
+
+    @Volatile
+    private var activeUtteranceId: String? = null
 
     @Volatile
     private var activeDoneCallback: (() -> Unit)? = null
@@ -199,25 +216,32 @@ class VoiceCoordinator(
                 runCatching { tts?.language = Locale.getDefault() }
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
-                        speaking.set(true)
+                        synchronized(ttsLock) {
+                            if (utteranceId != null && utteranceId == activeUtteranceId) {
+                                speaking.set(true)
+                            }
+                        }
                     }
 
                     override fun onDone(utteranceId: String?) {
-                        onTtsFinished()
+                        onTtsFinished(utteranceId)
                     }
 
                     @Deprecated("Deprecated in API 21")
                     override fun onError(utteranceId: String?) {
-                        onTtsFinished()
+                        onTtsFinished(utteranceId)
                     }
 
                     override fun onError(utteranceId: String?, errorCode: Int) {
-                        onTtsFinished()
+                        onTtsFinished(utteranceId)
                     }
                 })
                 ttsReady.set(true)
-                val queued = pendingUtterance
-                pendingUtterance = null
+                val queued = synchronized(ttsLock) {
+                    val pending = pendingUtterance
+                    pendingUtterance = null
+                    pending
+                }
                 if (queued != null) {
                     speak(queued.first, queued.second)
                 }
@@ -248,26 +272,34 @@ class VoiceCoordinator(
         }
 
         if (!ttsReady.get()) {
-            pendingUtterance = cleaned to onDone
+            synchronized(ttsLock) {
+                pendingUtterance = cleaned to onDone
+            }
             return
         }
 
-        activeDoneCallback = onDone
-        speaking.set(true)
         val utteranceId = "skydive-${UUID.randomUUID()}"
+        synchronized(ttsLock) {
+            activeUtteranceId = utteranceId
+            activeDoneCallback = onDone
+            speaking.set(true)
+        }
         val result = runCatching {
             tts?.speak(cleaned, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
         }.getOrNull()
 
         if (result != TextToSpeech.SUCCESS) {
-            onTtsFinished()
+            onTtsFinished(utteranceId)
         }
     }
 
     override fun stopSpeaking() {
-        pendingUtterance = null
-        speaking.set(false)
-        activeDoneCallback = null
+        synchronized(ttsLock) {
+            pendingUtterance = null
+            activeUtteranceId = null
+            speaking.set(false)
+            activeDoneCallback = null
+        }
         runCatching { tts?.stop() }
     }
 
@@ -278,27 +310,34 @@ class VoiceCoordinator(
     ) {
         if (released.get()) return
 
-        // On speakerphone, defer STT until active TTS completes to avoid self-echo.
-        if (isSpeakerHalfDuplex && speaking.get()) {
-            deferredListen = PendingListenRequest(onPartial, onFinal, onError)
-            return
+        synchronized(ttsLock) {
+            // On speakerphone, defer STT until active TTS completes to avoid self-echo.
+            if (isSpeakerHalfDuplex && speaking.get()) {
+                deferredListen = PendingListenRequest(onPartial, onFinal, onError)
+                return
+            }
+            deferredListen = null
         }
 
-        deferredListen = null
         startEngineWithBargeIn(onPartial, onFinal, onError)
     }
 
     override fun stopListening() {
-        deferredListen = null
+        synchronized(ttsLock) {
+            deferredListen = null
+        }
         voiceInputEngine.stopListening()
     }
 
     override fun release() {
         if (!released.compareAndSet(false, true)) return
-        deferredListen = null
-        pendingUtterance = null
-        activeDoneCallback = null
-        speaking.set(false)
+        synchronized(ttsLock) {
+            deferredListen = null
+            pendingUtterance = null
+            activeUtteranceId = null
+            activeDoneCallback = null
+            speaking.set(false)
+        }
         voiceInputEngine.release()
         runCatching {
             tts?.stop()
@@ -330,12 +369,20 @@ class VoiceCoordinator(
         )
     }
 
-    private fun onTtsFinished() {
-        speaking.set(false)
-        val callback = activeDoneCallback
-        activeDoneCallback = null
-        val resumeListen = deferredListen
-        deferredListen = null
+    private fun onTtsFinished(utteranceId: String?) {
+        val callback: (() -> Unit)?
+        val resumeListen: PendingListenRequest?
+        synchronized(ttsLock) {
+            if (utteranceId == null || utteranceId != activeUtteranceId) {
+                return
+            }
+            activeUtteranceId = null
+            speaking.set(false)
+            callback = activeDoneCallback
+            activeDoneCallback = null
+            resumeListen = deferredListen
+            deferredListen = null
+        }
 
         mainHandler.post {
             callback?.invoke()

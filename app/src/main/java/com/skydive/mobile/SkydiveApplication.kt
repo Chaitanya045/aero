@@ -1,7 +1,11 @@
 package com.skydive.mobile
 
+import android.Manifest
 import android.app.Application
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.util.Log
+import androidx.core.content.ContextCompat
 import com.skydive.mobile.core.cloud.OpenCodeGoClient
 import com.skydive.mobile.core.model.AgentState
 import com.skydive.mobile.core.model.ExecutionMode
@@ -14,8 +18,10 @@ import com.skydive.mobile.system.SkydiveAccessibilityService
 import com.skydive.mobile.system.SkydiveImeService
 import com.skydive.mobile.system.VoiceCoordinator
 import com.skydive.mobile.ui.ConfigStore
+import com.skydive.mobile.ui.FixtureActivity
 import com.skydive.mobile.ui.MainAppHost
 import com.skydive.mobile.ui.overlay.SkydiveOverlayManager
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -24,7 +30,10 @@ import kotlinx.coroutines.launch
 
 class SkydiveApplication : Application(), MainAppHost {
 
-    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e(TAG, "Recovered uncaught coroutine exception", throwable)
+    }
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + exceptionHandler)
 
     override lateinit var configStore: ConfigStore
         private set
@@ -102,16 +111,14 @@ class SkydiveApplication : Application(), MainAppHost {
         ScreenCaptureService.onCaptureStateChanged = {
             refreshSystemStatus()
         }
-        ScreenCaptureService.onSecureFrameDetected = { luma ->
+        ScreenCaptureService.onSecureFrameDetected = {
             val pkg = SkydiveAccessibilityService.instance
-                ?.rootInActiveWindow
-                ?.packageName
-                ?.toString()
+                ?.currentForegroundPackage()
                 .orEmpty()
                 .ifBlank { "secure_app" }
             sessionController.handleSecureScreen(
                 packageName = pkg,
-                reason = "Blacked-out secure screen detected (luma=${"%.1f".format(luma)})",
+                reason = "Banking/private screen detected — paused for your privacy",
             )
         }
     }
@@ -125,15 +132,25 @@ class SkydiveApplication : Application(), MainAppHost {
     }
 
     override fun submitCommand(command: String, allowOwnPackage: Boolean) {
-        sessionController.submitUserCommand(command, allowOwnPackage = allowOwnPackage)
+        val effectiveAllowOwn = allowOwnPackage || FixtureActivity.isForeground
+        sessionController.submitUserCommand(command, allowOwnPackage = effectiveAllowOwn)
     }
 
     override fun runDryRunDemo() {
+        if (SkydiveAccessibilityService.instance == null) {
+            sessionController.wakeListening("Enable Assistant Control above to preview on screen")
+            return
+        }
         val previous = sessionController.snapshot.value.mode
         sessionController.setMode(ExecutionMode.DRY_RUN)
         sessionController.submitUserCommand("open maps", allowOwnPackage = true)
         if (previous != ExecutionMode.DRY_RUN) {
-            configStore.executionMode = ExecutionMode.DRY_RUN
+            appScope.launch {
+                kotlinx.coroutines.delay(300)
+                if (sessionController.snapshot.value.mode == ExecutionMode.DRY_RUN) {
+                    sessionController.setMode(previous)
+                }
+            }
         }
     }
 
@@ -164,23 +181,32 @@ class SkydiveApplication : Application(), MainAppHost {
     }
 
     override fun startVoiceListen() {
-        sessionController.wakeListening()
+        val hasMic = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasMic) {
+            sessionController.wakeListening("Allow Microphone permission in Skydive app")
+            return
+        }
+
+        sessionController.wakeListening("Listening...")
         voiceCoordinator.startListening(
             onPartial = { partial ->
                 if (partial.isNotBlank()) {
-                    sessionController.wakeListening()
+                    sessionController.wakeListening(partial)
                 }
             },
             onFinal = { finalText ->
                 if (finalText.isNotBlank()) {
-                    sessionController.submitUserCommand(finalText)
+                    submitCommand(finalText)
                 }
             },
             onError = { err ->
                 if (sessionController.snapshot.value.state is AgentState.Listening) {
                     sessionController.collapseToIdle()
                 }
-                android.util.Log.d("SkydiveVoice", "Voice listen ended: $err")
+                Log.d(TAG, "Voice listen ended: $err")
             },
         )
     }
@@ -203,5 +229,9 @@ class SkydiveApplication : Application(), MainAppHost {
 
     override fun cancelPendingConfirm() {
         sessionController.cancelPendingConfirm()
+    }
+
+    private companion object {
+        const val TAG = "SkydiveApp"
     }
 }

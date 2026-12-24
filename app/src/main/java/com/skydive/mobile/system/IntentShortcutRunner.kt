@@ -22,13 +22,18 @@ class IntentShortcutRunner(
         val startedAt = SystemClock.elapsedRealtime()
 
         if (!deepLinkUri.isNullOrBlank()) {
-            val uriIntent = Intent(Intent.ACTION_VIEW, Uri.parse(deepLinkUri.trim())).apply {
+            val trimmed = deepLinkUri.trim()
+            val uriIntent = if (trimmed.startsWith("android.") || !trimmed.contains(':')) {
+                Intent(trimmed)
+            } else {
+                Intent(Intent.ACTION_VIEW, Uri.parse(trimmed))
+            }.apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             if (tryStart(uriIntent)) {
                 return ActionResult(
                     succeeded = true,
-                    message = "Opened deep link $deepLinkUri",
+                    message = "Opened deep link $trimmed",
                     dispatchMs = elapsedSince(startedAt),
                 )
             }

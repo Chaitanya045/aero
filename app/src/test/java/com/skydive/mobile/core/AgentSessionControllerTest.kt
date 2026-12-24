@@ -34,10 +34,16 @@ class AgentSessionControllerTest {
         val spokenMessages = mutableListOf<String>()
         var abortCount = 0
         var clearOverlayCount = 0
+        var captureSnapshotException: Throwable? = null
+        var executeActionException: Throwable? = null
 
-        override suspend fun captureSnapshot(includeScreenshot: Boolean): ScreenSnapshot = snapshotToReturn
+        override suspend fun captureSnapshot(includeScreenshot: Boolean): ScreenSnapshot {
+            captureSnapshotException?.let { throw it }
+            return snapshotToReturn
+        }
 
         override suspend fun executeAction(action: UiAction): ActionResult {
+            executeActionException?.let { throw it }
             executedActions += action
             return ActionResult(succeeded = true, message = "Executed ${action.intentReason}", dispatchMs = 18L)
         }
@@ -275,6 +281,119 @@ class AgentSessionControllerTest {
         assertEquals(0, cloud.callCount)
         assertEquals(0, driver.executedActions.size)
         assertTrue(controller.snapshot.value.state is AgentState.SecurePaused)
+    }
+
+    @Test
+    fun wakeListeningUpdatesLiveCaption() = runTest {
+        val controller = AgentSessionController(
+            driver = FakeDeviceDriver(),
+            cloudPlanner = FakeCloudPlanner(),
+            scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob()),
+        )
+
+        controller.wakeListening("open maps")
+        assertEquals(AgentState.Listening("open maps"), controller.snapshot.value.state)
+
+        controller.wakeListening()
+        assertEquals(AgentState.Listening("Listening..."), controller.snapshot.value.state)
+    }
+
+    @Test
+    fun submitUserCommandClearsOverlaysAtStartOfNewCommand() = runTest {
+        val driver = FakeDeviceDriver()
+        val controller = AgentSessionController(
+            driver = driver,
+            cloudPlanner = FakeCloudPlanner(),
+            scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob()),
+        )
+        controller.setMode(ExecutionMode.GUIDE)
+
+        assertEquals(0, driver.clearOverlayCount)
+
+        val firstJob = controller.submitUserCommand("tap settings")
+        advanceUntilIdle()
+        firstJob.join()
+        assertEquals(1, driver.clearOverlayCount)
+
+        val secondJob = controller.submitUserCommand("tap settings")
+        advanceUntilIdle()
+        secondJob.join()
+        assertEquals(2, driver.clearOverlayCount)
+    }
+
+    @Test
+    fun captureSnapshotExceptionRecoversCleanlyToListening() = runTest {
+        val driver = FakeDeviceDriver().apply {
+            captureSnapshotException = IllegalStateException("Binder IPC timeout")
+        }
+        val controller = AgentSessionController(
+            driver = driver,
+            cloudPlanner = FakeCloudPlanner(),
+            scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob()),
+        )
+
+        val job = controller.submitUserCommand("tap settings")
+        advanceUntilIdle()
+        job.join()
+
+        val state = controller.snapshot.value.state
+        assertTrue(state is AgentState.Listening)
+        assertEquals("Recovered from error: Binder IPC timeout", (state as AgentState.Listening).caption)
+        assertEquals(1, controller.snapshot.value.steps.size)
+        assertEquals(false, controller.snapshot.value.steps.single().succeeded)
+    }
+
+    @Test
+    fun executeActionExceptionRecoversCleanlyToListening() = runTest {
+        val driver = FakeDeviceDriver().apply {
+            executeActionException = IllegalStateException("Accessibility gesture failed")
+        }
+        val controller = AgentSessionController(
+            driver = driver,
+            cloudPlanner = FakeCloudPlanner(),
+            scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob()),
+        )
+
+        val job = controller.submitUserCommand("tap settings")
+        advanceUntilIdle()
+        job.join()
+
+        val state = controller.snapshot.value.state
+        assertTrue(state is AgentState.Listening)
+        assertEquals("Recovered from error: Accessibility gesture failed", (state as AgentState.Listening).caption)
+    }
+
+    @Test
+    fun rapidBackToBackCommandsCancelPriorInFlightJob() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val driver = FakeDeviceDriver()
+        val cloud = FakeCloudPlanner { _, _, _ ->
+            gate.await()
+            CloudPlanResult(
+                action = UiAction.SpeakOnly("Stale cloud reply"),
+                spokenReply = "Stale cloud reply",
+                modelId = "gpt-6-luna",
+                transportMs = 10L,
+                inferenceMs = 50L,
+                estimatedCostUsd = 0.001,
+            )
+        }
+        val controller = AgentSessionController(
+            driver = driver,
+            cloudPlanner = cloud,
+            scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob()),
+        )
+
+        val firstJob = controller.submitUserCommand("find the cheapest flight")
+        testScheduler.runCurrent()
+
+        val secondJob = controller.submitUserCommand("tap settings")
+        advanceUntilIdle()
+        secondJob.join()
+
+        assertTrue(firstJob.isCancelled)
+        assertEquals(1, driver.executedActions.size)
+        assertTrue(driver.executedActions.single() is UiAction.Tap)
     }
 
     companion object {

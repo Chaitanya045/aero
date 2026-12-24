@@ -22,6 +22,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Looper
 import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.view.WindowManager
@@ -70,6 +71,7 @@ data class CapturedFrame(
 class ScreenCaptureService : Service() {
 
     private val stopping = AtomicBoolean(false)
+    private val captureLock = Any()
 
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
@@ -82,6 +84,7 @@ class ScreenCaptureService : Service() {
     private var rowBuffer: ByteArray? = null
     private var lastEncodedHash: Long = 0L
     private var lastEncodedAtMs: Long = 0L
+    private var inSecureFrameState: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -106,6 +109,7 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onDestroy() {
+        stopping.set(true)
         cleanupResources()
         super.onDestroy()
     }
@@ -212,7 +216,7 @@ class ScreenCaptureService : Service() {
         // Android 14+ requirement: register MediaProjection.Callback BEFORE createVirtualDisplay().
         val callback = object : MediaProjection.Callback() {
             override fun onStop() {
-                stopCaptureAndSelf()
+                Handler(Looper.getMainLooper()).post { stopCaptureAndSelf() }
             }
         }
         projectionCallback = callback
@@ -286,54 +290,69 @@ class ScreenCaptureService : Service() {
     }
 
     private fun processAvailableImage(reader: ImageReader) {
-        val image: Image = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return
-        try {
-            val width = image.width
-            val height = image.height
-            val plane = image.planes.firstOrNull() ?: return
-            val buffer = plane.buffer ?: return
-            val pixelStride = plane.pixelStride
-            val rowStride = plane.rowStride
-            if (width <= 0 || height <= 0 || pixelStride < 4) return
+        var notifySecureLuma: Double? = null
+        synchronized(captureLock) {
+            if (stopping.get() || imageReader !== reader) return
+            val image: Image = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return
+            try {
+                if (stopping.get()) return
+                val width = image.width
+                val height = image.height
+                val plane = image.planes.firstOrNull() ?: return
+                val buffer = plane.buffer ?: return
+                val pixelStride = plane.pixelStride
+                val rowStride = plane.rowStride
+                if (width <= 0 || height <= 0 || pixelStride < 4) return
 
-            val (meanLuma, frameHash) = sampleGridStats(buffer, width, height, pixelStride, rowStride)
-            val nowMs = SystemClock.elapsedRealtime()
+                val (meanLuma, frameHash) = sampleGridStats(buffer, width, height, pixelStride, rowStride)
+                val nowMs = SystemClock.elapsedRealtime()
 
-            // FLAG_SECURE surfaces render blacked-out frames in MediaProjection.
-            if (meanLuma < SECURE_LUMA_THRESHOLD) {
-                latestCapturedFrame = CapturedFrame(
-                    jpegBytes = ByteArray(0),
-                    width = width,
-                    height = height,
-                    meanLuma = meanLuma,
-                    frameHash = frameHash,
-                    timestampMs = System.currentTimeMillis(),
-                )
-                onSecureFrameDetected?.invoke(meanLuma)
-                return
+                // FLAG_SECURE surfaces render blacked-out frames in MediaProjection.
+                if (meanLuma < SECURE_LUMA_THRESHOLD) {
+                    if (stopping.get()) return
+                    latestCapturedFrame = CapturedFrame(
+                        jpegBytes = ByteArray(0),
+                        width = width,
+                        height = height,
+                        meanLuma = meanLuma,
+                        frameHash = frameHash,
+                        timestampMs = System.currentTimeMillis(),
+                    )
+                    if (!inSecureFrameState) {
+                        inSecureFrameState = true
+                        notifySecureLuma = meanLuma
+                    }
+                } else {
+                    inSecureFrameState = false
+
+                    val previous = latestCapturedFrame
+                    val needsEncode = previous == null ||
+                        previous.jpegBytes.isEmpty() ||
+                        frameHash != lastEncodedHash ||
+                        (nowMs - lastEncodedAtMs) >= CHANGE_GATE_INTERVAL_MS
+
+                    if (!needsEncode || stopping.get()) return
+
+                    val jpegBytes = encodeRgbaToJpeg(buffer, width, height, pixelStride, rowStride)
+                    if (stopping.get()) return
+                    lastEncodedHash = frameHash
+                    lastEncodedAtMs = nowMs
+                    latestCapturedFrame = CapturedFrame(
+                        jpegBytes = jpegBytes,
+                        width = width,
+                        height = height,
+                        meanLuma = meanLuma,
+                        frameHash = frameHash,
+                        timestampMs = System.currentTimeMillis(),
+                    )
+                }
+            } finally {
+                image.close()
             }
+        }
 
-            val previous = latestCapturedFrame
-            val needsEncode = previous == null ||
-                previous.jpegBytes.isEmpty() ||
-                frameHash != lastEncodedHash ||
-                (nowMs - lastEncodedAtMs) >= CHANGE_GATE_INTERVAL_MS
-
-            if (!needsEncode) return
-
-            val jpegBytes = encodeRgbaToJpeg(buffer, width, height, pixelStride, rowStride)
-            lastEncodedHash = frameHash
-            lastEncodedAtMs = nowMs
-            latestCapturedFrame = CapturedFrame(
-                jpegBytes = jpegBytes,
-                width = width,
-                height = height,
-                meanLuma = meanLuma,
-                frameHash = frameHash,
-                timestampMs = System.currentTimeMillis(),
-            )
-        } finally {
-            image.close()
+        notifySecureLuma?.let { luma ->
+            onSecureFrameDetected?.invoke(luma)
         }
     }
 
@@ -349,11 +368,19 @@ class ScreenCaptureService : Service() {
         var sampleCount = 0
         var hash = FNV_OFFSET_BASIS
 
+        // Sample only the interior content region (x: 5%..95%, y: 10%..88%) so bright
+        // system status/nav bars do not pollute meanLuma on FLAG_SECURE screens.
+        val minX = (width * 0.05).toInt().coerceIn(0, width - 1)
+        val maxX = (width * 0.95).toInt().coerceIn(minX, width - 1)
+        val minY = (height * 0.10).toInt().coerceIn(0, height - 1)
+        val maxY = (height * 0.88).toInt().coerceIn(minY, height - 1)
+        val denom = (SAMPLE_GRID_SIZE - 1).coerceAtLeast(1)
+
         for (gy in 0 until SAMPLE_GRID_SIZE) {
-            val y = ((gy * height) / SAMPLE_GRID_SIZE).coerceIn(0, height - 1)
+            val y = (minY + (gy * (maxY - minY)) / denom).coerceIn(minY, maxY)
             val rowOffset = y * rowStride
             for (gx in 0 until SAMPLE_GRID_SIZE) {
-                val x = ((gx * width) / SAMPLE_GRID_SIZE).coerceIn(0, width - 1)
+                val x = (minX + (gx * (maxX - minX)) / denom).coerceIn(minX, maxX)
                 val idx = rowOffset + x * pixelStride
                 if (idx + 2 >= limit) continue
 
@@ -450,38 +477,41 @@ class ScreenCaptureService : Service() {
     private fun cleanupResources() {
         val wasRunning = runningFlag.getAndSet(false)
 
-        runCatching { virtualDisplay?.release() }
-        virtualDisplay = null
+        synchronized(captureLock) {
+            runCatching { virtualDisplay?.release() }
+            virtualDisplay = null
 
-        runCatching {
-            imageReader?.setOnImageAvailableListener(null, null)
-            imageReader?.close()
-        }
-        imageReader = null
-
-        val callback = projectionCallback
-        val projection = mediaProjection
-        projectionCallback = null
-        mediaProjection = null
-        if (projection != null) {
-            if (callback != null) {
-                runCatching { projection.unregisterCallback(callback) }
+            runCatching {
+                imageReader?.setOnImageAvailableListener(null, null)
+                imageReader?.close()
             }
-            runCatching { projection.stop() }
-        }
+            imageReader = null
 
-        runCatching { captureThread?.quitSafely() }
-        captureThread = null
-        captureHandler = null
+            val callback = projectionCallback
+            val projection = mediaProjection
+            projectionCallback = null
+            mediaProjection = null
+            if (projection != null) {
+                if (callback != null) {
+                    runCatching { projection.unregisterCallback(callback) }
+                }
+                runCatching { projection.stop() }
+            }
 
-        reusableBitmap?.let { bmp ->
-            if (!bmp.isRecycled) bmp.recycle()
+            runCatching { captureThread?.quitSafely() }
+            captureThread = null
+            captureHandler = null
+
+            reusableBitmap?.let { bmp ->
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+            reusableBitmap = null
+            rowBuffer = null
+            lastEncodedHash = 0L
+            lastEncodedAtMs = 0L
+            inSecureFrameState = false
+            latestCapturedFrame = null
         }
-        reusableBitmap = null
-        rowBuffer = null
-        lastEncodedHash = 0L
-        lastEncodedAtMs = 0L
-        latestCapturedFrame = null
 
         if (wasRunning) {
             onCaptureStateChanged?.invoke(false)

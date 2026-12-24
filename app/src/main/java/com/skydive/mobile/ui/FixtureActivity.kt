@@ -13,6 +13,9 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 
 /**
  * Deterministic on-device Test Lab activity with real clickable views for emulator
@@ -42,13 +45,27 @@ class FixtureActivity : AppCompatActivity() {
         applySecureModeUi()
     }
 
+    override fun onResume() {
+        super.onResume()
+        isForeground = true
+    }
+
+    override fun onPause() {
+        isForeground = false
+        super.onPause()
+    }
+
     private fun buildLayout(): View {
         rootScroll = ScrollView(this).apply {
             isFillViewport = true
         }
+        val baseLeft = dp(18)
+        val baseTop = dp(22)
+        val baseRight = dp(18)
+        val baseBottom = dp(36)
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(22), dp(18), dp(36))
+            setPadding(baseLeft, baseTop, baseRight, baseBottom)
         }
 
         // Header bar
@@ -256,6 +273,18 @@ class FixtureActivity : AppCompatActivity() {
         }
 
         rootScroll.addView(content)
+        ViewCompat.setOnApplyWindowInsetsListener(rootScroll) { _, windowInsets ->
+            val insets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
+            )
+            content.setPadding(
+                baseLeft + insets.left,
+                baseTop + insets.top,
+                baseRight + insets.right,
+                baseBottom + insets.bottom,
+            )
+            windowInsets
+        }
         return rootScroll
     }
 
@@ -300,6 +329,10 @@ class FixtureActivity : AppCompatActivity() {
             statusCard.background = roundedRect(Color.parseColor("#1E293B"), dp(14), Color.parseColor("#0284C7"), dp(1))
             statusText.setTextColor(Color.WHITE)
         }
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !darkThemeEnabled
+            isAppearanceLightNavigationBars = !darkThemeEnabled
+        }
     }
 
     private fun makeActionButton(
@@ -332,4 +365,9 @@ class FixtureActivity : AppCompatActivity() {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    companion object {
+        @Volatile
+        var isForeground: Boolean = false
+    }
 }

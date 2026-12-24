@@ -8,7 +8,9 @@ import com.skydive.mobile.core.model.ScreenSnapshot
 import com.skydive.mobile.core.model.ScrollDirection
 import com.skydive.mobile.core.model.UiAction
 import com.skydive.mobile.core.model.UiRect
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -30,16 +32,20 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.EventListener
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import java.io.IOException
 import java.util.Base64
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlin.math.roundToInt
 
 /**
@@ -95,32 +101,33 @@ class OpenCodeGoClient(
 
         val startedNs = System.nanoTime()
         try {
-            timedClient.newCall(request).execute().use { response ->
-                val bodyText = response.body?.string().orEmpty()
-                val totalMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
-                val (transportMs, inferenceMs) = timing.computeSplit(totalMs)
+            val response = timedClient.newCall(request).awaitResponseData()
+            val bodyText = response.bodyText
+            val totalMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
+            val (transportMs, inferenceMs) = timing.computeSplit(totalMs)
 
-                if (!response.isSuccessful) {
-                    val err = "HTTP ${response.code}: ${bodyText.take(240)}"
-                    return@withContext CloudPlanResult(
-                        action = UiAction.SpeakOnly("Cloud planner returned an error (${response.code})."),
-                        spokenReply = "Cloud planner returned an error.",
-                        modelId = config.modelId,
-                        transportMs = transportMs,
-                        inferenceMs = inferenceMs,
-                        estimatedCostUsd = 0.0,
-                        rawError = err,
-                    )
-                }
-
-                parseCompletionResponse(
-                    bodyText = bodyText,
-                    snapshot = snapshot,
-                    fallbackModelId = config.modelId,
+            if (!response.isSuccessful) {
+                val err = "HTTP ${response.code}: ${bodyText.take(240)}"
+                return@withContext CloudPlanResult(
+                    action = UiAction.SpeakOnly("Cloud planner returned an error (${response.code})."),
+                    spokenReply = "Cloud planner returned an error.",
+                    modelId = config.modelId,
                     transportMs = transportMs,
                     inferenceMs = inferenceMs,
+                    estimatedCostUsd = 0.0,
+                    rawError = err,
                 )
             }
+
+            parseCompletionResponse(
+                bodyText = bodyText,
+                snapshot = snapshot,
+                fallbackModelId = config.modelId,
+                transportMs = transportMs,
+                inferenceMs = inferenceMs,
+            )
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (ex: Exception) {
             val totalMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
             CloudPlanResult(
@@ -159,33 +166,74 @@ class OpenCodeGoClient(
         val request = buildChatRequest(config, payload.toString())
         val startedNs = System.nanoTime()
         try {
-            httpClient.newCall(request).execute().use { response ->
-                val latencyMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
-                val bodyText = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    return@withContext Result.failure(
-                        IOException("HTTP ${response.code}: ${bodyText.take(200)}"),
-                    )
-                }
-                val root = json.parseToJsonElement(bodyText).jsonObject
-                val reply = root["choices"]
-                    ?.jsonArray
-                    ?.firstOrNull()
-                    ?.jsonObject
-                    ?.get("message")
-                    ?.jsonObject
-                    ?.get("content")
-                    ?.jsonPrimitive
-                    ?.contentOrNull
-                    ?.trim()
-                    ?.ifBlank { "OK" }
-                    ?: "OK"
-                Result.success(reply to latencyMs)
+            val response = httpClient.newCall(request).awaitResponseData()
+            val latencyMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
+            val bodyText = response.bodyText
+            if (!response.isSuccessful) {
+                return@withContext Result.failure(
+                    IOException("HTTP ${response.code}: ${bodyText.take(200)}"),
+                )
             }
+            val root = json.parseToJsonElement(bodyText).jsonObject
+            val reply = root["choices"]
+                ?.jsonArray
+                ?.firstOrNull()
+                ?.jsonObject
+                ?.get("message")
+                ?.jsonObject
+                ?.get("content")
+                ?.jsonPrimitive
+                ?.contentOrNull
+                ?.trim()
+                ?.ifBlank { "OK" }
+                ?: "OK"
+            Result.success(reply to latencyMs)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (ex: Exception) {
             Result.failure(ex)
         }
     }
+
+    private suspend fun Call.awaitResponseData(): HttpResponseData = suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation {
+            runCatching { cancel() }
+        }
+        enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) {
+                    cont.resumeWithException(e)
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use { res ->
+                    try {
+                        val bodyText = res.body?.string().orEmpty()
+                        if (cont.isActive) {
+                            cont.resume(
+                                HttpResponseData(
+                                    code = res.code,
+                                    isSuccessful = res.isSuccessful,
+                                    bodyText = bodyText,
+                                ),
+                            )
+                        }
+                    } catch (t: Throwable) {
+                        if (cont.isActive) {
+                            cont.resumeWithException(t)
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    private data class HttpResponseData(
+        val code: Int,
+        val isSuccessful: Boolean,
+        val bodyText: String,
+    )
 
     private fun buildChatRequest(config: CloudConfig, jsonBody: String): Request {
         val url = "${config.baseUrl.trimEnd('/')}/chat/completions"

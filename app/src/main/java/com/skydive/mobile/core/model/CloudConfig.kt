@@ -53,4 +53,7 @@ data class CloudConfig(
     val modelId: String = OpenCodeGoModels.DEFAULT_VISION_MODEL,
 ) {
     val isConfigured: Boolean get() = apiKey.isNotBlank()
+
+    override fun toString(): String =
+        "CloudConfig(baseUrl='$baseUrl', apiKey='${if (apiKey.isBlank()) "" else "***"}', modelId='$modelId')"
 }

@@ -26,12 +26,15 @@ android {
         versionName = "0.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        buildConfigField("String", "DEFAULT_OPENCODE_GO_API_KEY", "\"$openCodeGoKey\"")
         buildConfigField("String", "OPENCODE_GO_BASE_URL", "\"https://opencode.ai/zen/go/v1\"")
     }
 
     buildTypes {
+        debug {
+            buildConfigField("String", "DEFAULT_OPENCODE_GO_API_KEY", "\"$openCodeGoKey\"")
+        }
         release {
+            buildConfigField("String", "DEFAULT_OPENCODE_GO_API_KEY", "\"\"")
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

@@ -96,9 +96,18 @@ class SkydiveAccessibilityService : AccessibilityService() {
         return super.onKeyEvent(event)
     }
 
+    fun currentForegroundPackage(): String = runCatching {
+        val root = rootInActiveWindow ?: return@runCatching ""
+        try {
+            root.packageName?.toString().orEmpty()
+        } finally {
+            recycleLegacy(root)
+        }
+    }.getOrDefault("")
+
     fun captureUiNodes(maxNodes: Int = 48): Triple<String, List<UiNode>, Boolean> {
         val root = findActiveRootNode() ?: return Triple("", emptyList(), false)
-        val packageName = root.packageName?.toString().orEmpty()
+        val packageName = runCatching { root.packageName?.toString().orEmpty() }.getOrDefault("")
         val captured = ArrayList<UiNode>(maxNodes.coerceAtLeast(0))
         val locators = HashMap<Int, NodeLocator>()
         var hasSensitiveNode = false
@@ -109,9 +118,9 @@ class SkydiveAccessibilityService : AccessibilityService() {
             if (visited >= MAX_TRAVERSAL_NODES || depth > MAX_TRAVERSAL_DEPTH) return
             visited++
 
-            val isPwd = node.isPassword
+            val isPwd = runCatching { node.isPassword }.getOrDefault(false)
             val isSens = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                node.isAccessibilityDataSensitive
+                runCatching { node.isAccessibilityDataSensitive }.getOrDefault(false)
             } else {
                 false
             }
@@ -120,23 +129,35 @@ class SkydiveAccessibilityService : AccessibilityService() {
             }
 
             val rect = Rect()
-            node.getBoundsInScreen(rect)
-            val visible = node.isVisibleToUser &&
+            val gotBounds = runCatching {
+                node.getBoundsInScreen(rect)
+                true
+            }.getOrDefault(false)
+            val visible = gotBounds &&
+                runCatching { node.isVisibleToUser }.getOrDefault(false) &&
                 rect.width() > 0 &&
                 rect.height() > 0 &&
                 rect.right > 0 &&
                 rect.bottom > 0
 
-            val clickable = node.isClickable
-            val editable = node.isEditable
-            val scrollable = node.isScrollable
-            val checkable = node.isCheckable
-            val checked = node.isChecked
+            val clickable = runCatching { node.isClickable }.getOrDefault(false)
+            val editable = runCatching { node.isEditable }.getOrDefault(false)
+            val scrollable = runCatching { node.isScrollable }.getOrDefault(false)
+            val checkable = runCatching { node.isCheckable }.getOrDefault(false)
+            val checked = runCatching { node.isChecked }.getOrDefault(false)
 
-            val rawText = if (isPwd || isSens) "" else node.text?.toString()?.trim().orEmpty()
-            val rawDesc = if (isPwd || isSens) "" else node.contentDescription?.toString()?.trim().orEmpty()
-            val viewId = node.viewIdResourceName.orEmpty()
-            val className = node.className?.toString().orEmpty()
+            val rawText = if (isPwd || isSens) {
+                ""
+            } else {
+                runCatching { node.text?.toString()?.trim().orEmpty() }.getOrDefault("")
+            }
+            val rawDesc = if (isPwd || isSens) {
+                ""
+            } else {
+                runCatching { node.contentDescription?.toString()?.trim().orEmpty() }.getOrDefault("")
+            }
+            val viewId = runCatching { node.viewIdResourceName.orEmpty() }.getOrDefault("")
+            val className = runCatching { node.className?.toString().orEmpty() }.getOrDefault("")
 
             if (visible && editable) {
                 editableOrdinal++
@@ -174,10 +195,10 @@ class SkydiveAccessibilityService : AccessibilityService() {
                 )
             }
 
-            val childCount = node.childCount
+            val childCount = runCatching { node.childCount }.getOrDefault(0)
             for (i in 0 until childCount) {
                 if (visited >= MAX_TRAVERSAL_NODES) break
-                val child = node.getChild(i) ?: continue
+                val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
                 try {
                     visit(child, depth + 1)
                 } finally {
@@ -238,6 +259,11 @@ class SkydiveAccessibilityService : AccessibilityService() {
     fun performTypeText(text: String, submit: Boolean, targetNodeId: Int? = null): ActionResult {
         val startedAt = SystemClock.elapsedRealtime()
 
+        // Ensure the intended target field is focused before headless IME commits text.
+        if (targetNodeId != null) {
+            focusTargetNode(targetNodeId)
+        }
+
         // Prefer headless IME for reliable atomic Unicode / emoji input when active.
         if (SkydiveImeService.isActive() && SkydiveImeService.commitAtomicText(text, submit)) {
             return ActionResult(
@@ -263,21 +289,48 @@ class SkydiveAccessibilityService : AccessibilityService() {
                 )
 
             try {
-                if (!targetNode.isFocused) {
-                    targetNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                if (!runCatching { targetNode.isFocused }.getOrDefault(false)) {
+                    runCatching { targetNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
                 }
                 val args = Bundle().apply {
                     putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
                 }
-                val setOk = targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                val setOk = runCatching {
+                    targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                }.getOrDefault(false)
                 if (setOk && submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    targetNode.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                    runCatching {
+                        targetNode.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                    }
                 }
                 ActionResult(
                     succeeded = setOk,
                     message = if (setOk) "Set text via accessibility node" else "ACTION_SET_TEXT rejected",
                     dispatchMs = elapsedSince(startedAt),
                 )
+            } finally {
+                if (targetNode !== root) {
+                    recycleLegacy(targetNode)
+                }
+            }
+        } finally {
+            recycleLegacy(root)
+        }
+    }
+
+    private fun focusTargetNode(targetNodeId: Int) {
+        val locator = lastNodeLocators[targetNodeId] ?: return
+        val root = findActiveRootNode() ?: return
+        try {
+            val targetNode = findNodeMatchingLocator(root, locator) ?: return
+            try {
+                val alreadyFocused = runCatching { targetNode.isFocused }.getOrDefault(false)
+                if (!alreadyFocused) {
+                    runCatching { targetNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+                    runCatching { targetNode.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
+                } else if (SkydiveImeService.isActive() && !SkydiveImeService.hasInputConnection()) {
+                    runCatching { targetNode.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
+                }
             } finally {
                 if (targetNode !== root) {
                     recycleLegacy(targetNode)
@@ -367,26 +420,30 @@ class SkydiveAccessibilityService : AccessibilityService() {
     }
 
     private fun findActiveRootNode(): AccessibilityNodeInfo? {
-        rootInActiveWindow?.let { return it }
+        runCatching { rootInActiveWindow }.getOrNull()?.let { return it }
 
         val windowList = runCatching { windows }.getOrNull().orEmpty()
         var bestAppWindow: AccessibilityWindowInfo? = null
         for (window in windowList) {
-            if (window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY ||
-                window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD
+            val type = runCatching { window.type }.getOrNull() ?: continue
+            if (type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY ||
+                type == AccessibilityWindowInfo.TYPE_INPUT_METHOD
             ) {
                 continue
             }
-            if (window.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
-                if (window.isFocused || window.isActive) {
-                    window.root?.let { return it }
+            if (type == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                val activeOrFocused = runCatching { window.isFocused || window.isActive }.getOrDefault(false)
+                if (activeOrFocused) {
+                    runCatching { window.root }.getOrNull()?.let { return it }
                 }
-                if (bestAppWindow == null || window.layer > bestAppWindow.layer) {
+                val bestLayer = bestAppWindow?.let { runCatching { it.layer }.getOrDefault(Int.MIN_VALUE) } ?: Int.MIN_VALUE
+                val currentLayer = runCatching { window.layer }.getOrDefault(Int.MIN_VALUE)
+                if (bestAppWindow == null || currentLayer > bestLayer) {
                     bestAppWindow = window
                 }
             }
         }
-        return bestAppWindow?.root
+        return bestAppWindow?.let { runCatching { it.root }.getOrNull() }
     }
 
     private fun resolveTargetEditableNode(
@@ -400,8 +457,8 @@ class SkydiveAccessibilityService : AccessibilityService() {
             }
         }
 
-        root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let { focused ->
-            if (focused.isEditable) {
+        runCatching { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()?.let { focused ->
+            if (runCatching { focused.isEditable }.getOrDefault(false)) {
                 return focused
             }
             if (focused !== root) {
@@ -424,10 +481,17 @@ class SkydiveAccessibilityService : AccessibilityService() {
             visited++
 
             val rect = Rect()
-            node.getBoundsInScreen(rect)
-            val visible = node.isVisibleToUser && rect.width() > 0 && rect.height() > 0
+            val gotBounds = runCatching {
+                node.getBoundsInScreen(rect)
+                true
+            }.getOrDefault(false)
+            val visible = gotBounds &&
+                runCatching { node.isVisibleToUser }.getOrDefault(false) &&
+                rect.width() > 0 &&
+                rect.height() > 0
+            val editable = runCatching { node.isEditable }.getOrDefault(false)
 
-            if (visible && node.isEditable) {
+            if (visible && editable) {
                 editableSeen++
             }
 
@@ -435,16 +499,17 @@ class SkydiveAccessibilityService : AccessibilityService() {
                 rect.top == locator.bounds.top &&
                 rect.right == locator.bounds.right &&
                 rect.bottom == locator.bounds.bottom
-            val viewIdMatch = locator.viewId.isNotEmpty() && node.viewIdResourceName == locator.viewId
-            val ordinalMatch = locator.editableOrdinal > 0 && node.isEditable && editableSeen == locator.editableOrdinal
+            val viewIdRes = runCatching { node.viewIdResourceName }.getOrNull()
+            val viewIdMatch = locator.viewId.isNotEmpty() && viewIdRes == locator.viewId
+            val ordinalMatch = locator.editableOrdinal > 0 && editable && editableSeen == locator.editableOrdinal
 
-            if (visible && (node.isEditable || !locator.editable) && (boundsMatch || viewIdMatch || ordinalMatch)) {
+            if (visible && (editable || !locator.editable) && (boundsMatch || viewIdMatch || ordinalMatch)) {
                 return node
             }
 
-            val count = node.childCount
+            val count = runCatching { node.childCount }.getOrDefault(0)
             for (i in 0 until count) {
-                val child = node.getChild(i) ?: continue
+                val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
                 val found = search(child, depth + 1)
                 if (found != null) {
                     if (found !== child) {
@@ -466,12 +531,12 @@ class SkydiveAccessibilityService : AccessibilityService() {
         fun search(node: AccessibilityNodeInfo, depth: Int): AccessibilityNodeInfo? {
             if (visited >= MAX_TRAVERSAL_NODES || depth > MAX_TRAVERSAL_DEPTH) return null
             visited++
-            if (node.isVisibleToUser && node.isEditable) {
+            if (runCatching { node.isVisibleToUser && node.isEditable }.getOrDefault(false)) {
                 return node
             }
-            val count = node.childCount
+            val count = runCatching { node.childCount }.getOrDefault(0)
             for (i in 0 until count) {
-                val child = node.getChild(i) ?: continue
+                val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
                 val found = search(child, depth + 1)
                 if (found != null) {
                     if (found !== child) {

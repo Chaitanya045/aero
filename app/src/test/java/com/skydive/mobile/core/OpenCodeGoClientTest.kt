@@ -6,6 +6,9 @@ import com.skydive.mobile.core.model.ScreenSnapshot
 import com.skydive.mobile.core.model.UiAction
 import com.skydive.mobile.core.model.UiNode
 import com.skydive.mobile.core.model.UiRect
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
@@ -20,6 +23,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.util.Base64
+import java.util.concurrent.TimeUnit
 
 class OpenCodeGoClientTest {
 
@@ -195,5 +199,55 @@ class OpenCodeGoClientTest {
         currentConfig = currentConfig.copy(apiKey = "")
         val unconfigured = client.testConnection()
         assertTrue(unconfigured.isFailure)
+    }
+
+    @Test
+    fun cancellingSlowPlanNextActionAbortsInFlightCallPromptly() = runBlocking {
+        val responseBody = """
+            {
+              "model": "gpt-6-luna",
+              "choices": [{
+                "message": {
+                  "role": "assistant",
+                  "content": "Delayed reply"
+                }
+              }]
+            }
+        """.trimIndent()
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeadersDelay(5, TimeUnit.SECONDS)
+                .setBody(responseBody),
+        )
+
+        val client = OpenCodeGoClient(
+            config = CloudConfig(
+                baseUrl = server.url("/zen/go/v1").toString(),
+                apiKey = "test-key",
+                modelId = "gpt-6-luna",
+            ),
+        )
+        val snapshot = ScreenSnapshot(
+            generation = 1L,
+            timestampMs = 1000L,
+            packageName = "com.example.app",
+            screenWidth = 1080,
+            screenHeight = 2000,
+            nodes = emptyList(),
+        )
+
+        val startedNs = System.nanoTime()
+        val job = launch(Dispatchers.Default) {
+            client.planNextAction("slow request", snapshot, ExecutionMode.ACT)
+        }
+        val recorded = server.takeRequest(2, TimeUnit.SECONDS)
+        assertNotNull(recorded)
+
+        job.cancelAndJoin()
+        val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
+
+        assertTrue(job.isCancelled)
+        assertTrue("Expected cancellation well under 5s header delay, took ${elapsedMs}ms", elapsedMs < 2_000L)
     }
 }
