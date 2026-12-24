@@ -10,9 +10,14 @@ import com.skydive.mobile.core.cloud.OpenCodeGoClient
 import com.skydive.mobile.core.model.AgentState
 import com.skydive.mobile.core.model.ExecutionMode
 import com.skydive.mobile.core.model.SessionSnapshot
+import com.skydive.mobile.core.model.SttBackend
 import com.skydive.mobile.core.state.AgentSessionController
 import com.skydive.mobile.system.AndroidDeviceDriver
+import com.skydive.mobile.system.AndroidSpeechRecognizerEngine
+import com.skydive.mobile.system.GroqWhisperSttEngine
+import com.skydive.mobile.system.HybridVoiceInputEngine
 import com.skydive.mobile.system.IntentShortcutRunner
+import com.skydive.mobile.system.OpenCodeGoAudioSttEngine
 import com.skydive.mobile.system.ScreenCaptureService
 import com.skydive.mobile.system.SkydiveAccessibilityService
 import com.skydive.mobile.system.SkydiveImeService
@@ -38,6 +43,7 @@ class SkydiveApplication : Application(), MainAppHost {
     override lateinit var configStore: ConfigStore
         private set
 
+    private lateinit var intentShortcutRunner: IntentShortcutRunner
     private lateinit var voiceCoordinator: VoiceCoordinator
     private lateinit var overlayManager: SkydiveOverlayManager
     private lateinit var cloudClient: OpenCodeGoClient
@@ -47,14 +53,35 @@ class SkydiveApplication : Application(), MainAppHost {
     override val sessionFlow: StateFlow<SessionSnapshot>
         get() = sessionController.snapshot
 
+    override val micRmsFlow: StateFlow<Float>
+        get() = voiceCoordinator.micRmsFlow
+
     override fun onCreate() {
         super.onCreate()
 
         configStore = ConfigStore(this)
-        voiceCoordinator = VoiceCoordinator(this)
+        intentShortcutRunner = IntentShortcutRunner(this)
+
+        val configProvider = { configStore.currentCloudConfig() }
+        val openCodeAudioStt = OpenCodeGoAudioSttEngine(configProvider = configProvider)
+        val groqWhisperStt = GroqWhisperSttEngine(configProvider = configProvider)
+        val deviceSpeechEngine = AndroidSpeechRecognizerEngine(this)
+        val hybridVoiceEngine = HybridVoiceInputEngine(
+            context = this,
+            configProvider = configProvider,
+            openCodeStt = openCodeAudioStt,
+            groqStt = groqWhisperStt,
+            deviceEngine = deviceSpeechEngine,
+            appVocabularyProvider = { intentShortcutRunner.listTopAppNames() },
+        )
+        voiceCoordinator = VoiceCoordinator(
+            context = this,
+            voiceInputEngine = hybridVoiceEngine,
+        )
 
         overlayManager = SkydiveOverlayManager(
             onWakeListening = { startVoiceListen() },
+            onStopVoiceListen = { stopVoiceListen() },
             onCollapseToIdle = {
                 voiceCoordinator.stopListening()
                 sessionController.collapseToIdle()
@@ -65,11 +92,11 @@ class SkydiveApplication : Application(), MainAppHost {
             onQuickCommand = { cmd -> submitCommand(cmd) },
         )
 
-        cloudClient = OpenCodeGoClient(configProvider = { configStore.currentCloudConfig() })
+        cloudClient = OpenCodeGoClient(configProvider = configProvider)
 
         deviceDriver = AndroidDeviceDriver(
             context = this,
-            intentShortcutRunner = IntentShortcutRunner(this),
+            intentShortcutRunner = intentShortcutRunner,
             voiceCoordinator = voiceCoordinator,
             overlayRenderer = overlayManager,
         )
@@ -78,10 +105,12 @@ class SkydiveApplication : Application(), MainAppHost {
             driver = deviceDriver,
             cloudPlanner = cloudClient,
             scope = appScope,
+            isOwnPackageAllowed = { FixtureActivity.isForeground },
         )
 
         sessionController.setMode(configStore.executionMode)
         sessionController.setActiveModel(configStore.modelId)
+        sessionController.setActiveSttLabel(configStore.sttBackend.shortLabel)
 
         wireSystemCallbacks()
         observeOverlayUpdates()
@@ -94,7 +123,7 @@ class SkydiveApplication : Application(), MainAppHost {
             val st = sessionController.snapshot.value.state
             st is AgentState.Thinking ||
                 st is AgentState.Acting ||
-                st is AgentState.Listening ||
+                (st is AgentState.Listening && st.isMicActive) ||
                 st is AgentState.AwaitingConfirm ||
                 st is AgentState.Guiding
         }
@@ -129,6 +158,11 @@ class SkydiveApplication : Application(), MainAppHost {
                 overlayManager.renderSnapshot(snap)
             }
         }
+        appScope.launch {
+            voiceCoordinator.micRmsFlow.collect { rms ->
+                overlayManager.updateMicLevel(rms)
+            }
+        }
     }
 
     override fun submitCommand(command: String, allowOwnPackage: Boolean) {
@@ -138,20 +172,14 @@ class SkydiveApplication : Application(), MainAppHost {
 
     override fun runDryRunDemo() {
         if (SkydiveAccessibilityService.instance == null) {
-            sessionController.wakeListening("Enable Assistant Control above to preview on screen")
+            sessionController.showStatus("Enable Assistant Control above to preview on screen")
             return
         }
-        val previous = sessionController.snapshot.value.mode
-        sessionController.setMode(ExecutionMode.DRY_RUN)
-        sessionController.submitUserCommand("open maps", allowOwnPackage = true)
-        if (previous != ExecutionMode.DRY_RUN) {
-            appScope.launch {
-                kotlinx.coroutines.delay(300)
-                if (sessionController.snapshot.value.mode == ExecutionMode.DRY_RUN) {
-                    sessionController.setMode(previous)
-                }
-            }
-        }
+        sessionController.submitUserCommand(
+            command = "open maps",
+            allowOwnPackage = true,
+            modeOverride = ExecutionMode.DRY_RUN,
+        )
     }
 
     override fun setMode(mode: ExecutionMode) {
@@ -162,6 +190,11 @@ class SkydiveApplication : Application(), MainAppHost {
     override fun setModel(modelId: String) {
         configStore.modelId = modelId
         sessionController.setActiveModel(modelId)
+    }
+
+    override fun setSttBackend(backend: SttBackend) {
+        configStore.sttBackend = backend
+        sessionController.setActiveSttLabel(backend.shortLabel)
     }
 
     override fun hardStop(reason: String) {
@@ -186,15 +219,15 @@ class SkydiveApplication : Application(), MainAppHost {
             Manifest.permission.RECORD_AUDIO,
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasMic) {
-            sessionController.wakeListening("Allow Microphone permission in AERO app")
+            sessionController.showStatus("Allow Microphone permission in AERO app")
             return
         }
 
-        sessionController.wakeListening("Listening...")
+        sessionController.startListeningSession("Listening...")
         voiceCoordinator.startListening(
             onPartial = { partial ->
                 if (partial.isNotBlank()) {
-                    sessionController.wakeListening(partial)
+                    sessionController.updateListeningCaption(partial)
                 }
             },
             onFinal = { finalText ->
@@ -203,12 +236,21 @@ class SkydiveApplication : Application(), MainAppHost {
                 }
             },
             onError = { err ->
-                if (sessionController.snapshot.value.state is AgentState.Listening) {
-                    sessionController.collapseToIdle()
+                val current = sessionController.snapshot.value.state
+                if (current is AgentState.Listening && current.isMicActive) {
+                    if (err.contains("API key", ignoreCase = true)) {
+                        sessionController.showStatus(err)
+                    } else {
+                        sessionController.collapseToIdle()
+                    }
                 }
                 Log.d(TAG, "Voice listen ended: $err")
             },
         )
+    }
+
+    override fun stopVoiceListen() {
+        voiceCoordinator.finishListeningAndTranscribe()
     }
 
     override suspend fun testOpenCodeGoConnection(): Result<Pair<String, Long>> =
@@ -221,6 +263,10 @@ class SkydiveApplication : Application(), MainAppHost {
             imeEnabled = SkydiveImeService.isActive(),
             speakerHalfDuplex = voiceCoordinator.isSpeakerHalfDuplex,
         )
+    }
+
+    override fun onMainActivityForegroundChanged() {
+        overlayManager.onMainActivityForegroundChanged()
     }
 
     override fun approvePendingConfirm() {

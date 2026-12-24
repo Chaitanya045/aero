@@ -14,6 +14,7 @@ import com.skydive.mobile.core.model.ScreenSnapshot
 import com.skydive.mobile.core.model.ScrollDirection
 import com.skydive.mobile.core.model.UiAction
 import com.skydive.mobile.core.model.UiRect
+import kotlinx.coroutines.delay
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -31,6 +32,9 @@ class AndroidDeviceDriver(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val generationCounter = AtomicLong(0L)
 
+    @Volatile
+    private var packageBeforeLastAction: String? = null
+
     override suspend fun captureSnapshot(includeScreenshot: Boolean): ScreenSnapshot {
         val generation = generationCounter.incrementAndGet()
         val (screenWidth, screenHeight) = readDisplayDimensions()
@@ -44,13 +48,24 @@ class AndroidDeviceDriver(
         val isSecureFrame = meanLuma != null && meanLuma < SECURE_LUMA_THRESHOLD
         val isSecureScreen = hasSensitiveNode || isSecureFrame
 
+        val overlayBounds = activeOverlayRenderer()?.currentInteractiveBounds().orEmpty()
+
         val jpegBytes = if (includeScreenshot && !isSecureScreen) {
-            latestFrame?.jpegBytes?.takeIf { it.isNotEmpty() }
+            val rawJpeg = latestFrame?.jpegBytes?.takeIf { it.isNotEmpty() }
+            if (rawJpeg != null && nodes.isNotEmpty()) {
+                SomAnnotator.annotateJpeg(
+                    rawJpeg = rawJpeg,
+                    nodes = nodes,
+                    screenWidth = screenWidth,
+                    screenHeight = screenHeight,
+                    overlayBounds = overlayBounds,
+                )
+            } else {
+                rawJpeg
+            }
         } else {
             null
         }
-
-        val overlayBounds = activeOverlayRenderer()?.currentInteractiveBounds().orEmpty()
 
         return ScreenSnapshot(
             generation = generation,
@@ -61,14 +76,91 @@ class AndroidDeviceDriver(
             nodes = nodes,
             jpegBytes = jpegBytes,
             meanLuma = meanLuma,
+            frameHash = latestFrame?.frameHash,
             isSecureScreen = isSecureScreen,
             overlayExclusionBounds = overlayBounds,
         )
     }
 
+    override suspend fun waitForUiSettle(action: UiAction) {
+        val service = SkydiveAccessibilityService.instance
+        when (action) {
+            is UiAction.OpenApp,
+            is UiAction.GoHome,
+            -> {
+                val prevPkg = packageBeforeLastAction?.takeIf { it.isNotBlank() }
+                if (service != null) {
+                    service.waitForUiSettle(
+                        minWaitMs = 450L,
+                        quietWindowMs = 400L,
+                        maxWaitMs = 2_600L,
+                        expectPackageChangeFrom = prevPkg,
+                    )
+                } else {
+                    delay(600L)
+                }
+            }
+
+            is UiAction.Tap,
+            is UiAction.LongPress,
+            is UiAction.GoBack,
+            -> {
+                if (service != null) {
+                    service.waitForUiSettle(
+                        minWaitMs = 220L,
+                        quietWindowMs = 320L,
+                        maxWaitMs = 1_600L,
+                    )
+                } else {
+                    delay(300L)
+                }
+            }
+
+            is UiAction.Scroll,
+            is UiAction.Swipe,
+            -> {
+                if (service != null) {
+                    service.waitForUiSettle(
+                        minWaitMs = 260L,
+                        quietWindowMs = 300L,
+                        maxWaitMs = 1_300L,
+                    )
+                } else {
+                    delay(320L)
+                }
+            }
+
+            is UiAction.TypeText -> {
+                if (service != null) {
+                    service.waitForUiSettle(
+                        minWaitMs = 180L,
+                        quietWindowMs = 280L,
+                        maxWaitMs = 1_100L,
+                    )
+                } else {
+                    delay(240L)
+                }
+            }
+
+            is UiAction.Wait,
+            is UiAction.FinishTask,
+            is UiAction.AskUser,
+            is UiAction.SpeakOnly,
+            is UiAction.GuideHighlight,
+            is UiAction.Stop,
+            -> Unit
+        }
+    }
+
     override suspend fun executeAction(action: UiAction): ActionResult {
         val startedAt = SystemClock.elapsedRealtime()
         val service = SkydiveAccessibilityService.instance
+
+        packageBeforeLastAction = if (action is UiAction.OpenApp || action is UiAction.GoHome) {
+            service?.currentForegroundPackage()?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
 
         return when (action) {
             is UiAction.Tap -> {
@@ -173,6 +265,38 @@ class AndroidDeviceDriver(
                 ActionResult(
                     succeeded = true,
                     message = "Highlighted ${action.label}",
+                    dispatchMs = elapsedSince(startedAt),
+                )
+            }
+
+            is UiAction.Wait -> {
+                val safeWait = action.durationMs.coerceIn(250L, 4_000L)
+                delay(safeWait)
+                ActionResult(
+                    succeeded = true,
+                    message = action.intentReason.ifBlank { "Waited ${safeWait}ms for screen to settle" },
+                    dispatchMs = elapsedSince(startedAt),
+                )
+            }
+
+            is UiAction.AskUser -> {
+                if (action.question.isNotBlank()) {
+                    speakFeedback(action.question)
+                }
+                ActionResult(
+                    succeeded = true,
+                    message = action.question.ifBlank { "Waiting for user reply" },
+                    dispatchMs = elapsedSince(startedAt),
+                )
+            }
+
+            is UiAction.FinishTask -> {
+                if (action.summary.isNotBlank()) {
+                    speakFeedback(action.summary)
+                }
+                ActionResult(
+                    succeeded = true,
+                    message = action.summary.ifBlank { "Task completed" },
                     dispatchMs = elapsedSince(startedAt),
                 )
             }

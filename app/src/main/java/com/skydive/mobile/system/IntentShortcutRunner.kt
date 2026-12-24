@@ -11,19 +11,63 @@ import android.os.SystemClock
 import android.provider.Settings
 import com.skydive.mobile.core.model.ActionResult
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.min
 
 /**
- * ToolCUA-style fast Android Intent launcher that bypasses multi-step launcher navigation.
+ * ToolCUA-style fast Android Intent launcher that bypasses multi-step launcher navigation,
+ * supports YouTube search, Chrome/web URLs, Android Settings panels, fuzzy installed-app matching,
+ * and installed-app vocabulary extraction for STT biasing.
  */
 class IntentShortcutRunner(
     private val context: Context,
 ) {
+    @Volatile
+    private var cachedAppNames: List<String> = emptyList()
+
+    @Volatile
+    private var cachedAppNamesAtMs: Long = 0L
+
     fun openApp(appName: String, deepLinkUri: String? = null): ActionResult {
         val startedAt = SystemClock.elapsedRealtime()
+        val raw = appName.trim()
+        val normalized = raw.lowercase(Locale.US)
 
         if (!deepLinkUri.isNullOrBlank()) {
             val trimmed = deepLinkUri.trim()
-            val uriIntent = if (trimmed.startsWith("android.") || !trimmed.contains(':')) {
+            if (!isSafeDeepLink(trimmed)) {
+                return ActionResult(
+                    succeeded = false,
+                    message = "Blocked unsafe URI scheme",
+                    dispatchMs = elapsedSince(startedAt),
+                )
+            }
+            val lower = trimmed.lowercase(Locale.US)
+            val preferYoutube = normalized.contains("youtube") || lower.contains("youtube.com")
+            val preferChrome = normalized.contains("chrome")
+
+            if (lower.startsWith("http://") || lower.startsWith("https://")) {
+                if (preferYoutube) {
+                    val ytIntent = Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)).apply {
+                        setPackage(YOUTUBE_PACKAGE)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    if (tryStart(ytIntent)) {
+                        return ActionResult(true, "Opened YouTube", elapsedSince(startedAt))
+                    }
+                }
+                if (preferChrome) {
+                    val chromeIntent = Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)).apply {
+                        setPackage(CHROME_PACKAGE)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    if (tryStart(chromeIntent)) {
+                        return ActionResult(true, "Opened in Chrome", elapsedSince(startedAt))
+                    }
+                }
+            }
+
+            val uriIntent = if (trimmed.startsWith("android.settings.")) {
                 Intent(trimmed)
             } else {
                 Intent(Intent.ACTION_VIEW, Uri.parse(trimmed))
@@ -38,9 +82,6 @@ class IntentShortcutRunner(
                 )
             }
         }
-
-        val raw = appName.trim()
-        val normalized = raw.lowercase(Locale.US)
 
         if (normalized.isEmpty()) {
             return ActionResult(
@@ -63,27 +104,69 @@ class IntentShortcutRunner(
             }
         }
 
-        // Fast-path: Display Settings
-        if (normalized == "display settings" || (normalized.contains("display") && normalized.contains("settings"))) {
-            val displayIntent = Intent(Settings.ACTION_DISPLAY_SETTINGS).apply {
+        // Fast-path: Android Settings panels
+        resolveSettingsPanel(normalized)?.let { (action, label) ->
+            val settingsIntent = Intent(action).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            return if (tryStart(displayIntent)) {
-                ActionResult(true, "Opened Display Settings", elapsedSince(startedAt))
+            if (tryStart(settingsIntent)) {
+                return ActionResult(true, "Opened $label", elapsedSince(startedAt))
+            }
+            if (action != Settings.ACTION_SETTINGS) {
+                val fallbackSettings = Intent(Settings.ACTION_SETTINGS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (tryStart(fallbackSettings)) {
+                    return ActionResult(true, "Opened Settings", elapsedSince(startedAt))
+                }
+            }
+            return ActionResult(false, "Unable to launch $label", elapsedSince(startedAt))
+        }
+
+        // Fast-path: YouTube / YouTube search deep link
+        extractYoutubeQuery(raw, normalized)?.let { query ->
+            if (query.isNotBlank()) {
+                val searchUri = Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(query)}")
+                val ytAppIntent = Intent(Intent.ACTION_VIEW, searchUri).apply {
+                    setPackage(YOUTUBE_PACKAGE)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (tryStart(ytAppIntent)) {
+                    return ActionResult(true, "Opened YouTube search for \"$query\"", elapsedSince(startedAt))
+                }
+                val browserFallback = Intent(Intent.ACTION_VIEW, searchUri).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (tryStart(browserFallback)) {
+                    return ActionResult(true, "Opened YouTube search for \"$query\"", elapsedSince(startedAt))
+                }
             } else {
-                ActionResult(false, "Unable to launch Display Settings", elapsedSince(startedAt))
+                val ytLaunch = context.packageManager.getLaunchIntentForPackage(YOUTUBE_PACKAGE)?.apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (ytLaunch != null && tryStart(ytLaunch)) {
+                    return ActionResult(true, "Opened YouTube", elapsedSince(startedAt))
+                }
             }
         }
 
-        // Fast-path: System Settings
-        if (normalized == "settings" || normalized == "system settings") {
-            val settingsIntent = Intent(Settings.ACTION_SETTINGS).apply {
+        // Fast-path: Chrome / Browser URLs
+        extractBrowserUrl(raw, normalized)?.let { (url, preferChrome) ->
+            val parsedUri = Uri.parse(url)
+            if (preferChrome) {
+                val chromeIntent = Intent(Intent.ACTION_VIEW, parsedUri).apply {
+                    setPackage(CHROME_PACKAGE)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (tryStart(chromeIntent)) {
+                    return ActionResult(true, "Opened $url in Chrome", elapsedSince(startedAt))
+                }
+            }
+            val viewIntent = Intent(Intent.ACTION_VIEW, parsedUri).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            return if (tryStart(settingsIntent)) {
-                ActionResult(true, "Opened Settings", elapsedSince(startedAt))
-            } else {
-                ActionResult(false, "Unable to launch Settings", elapsedSince(startedAt))
+            if (tryStart(viewIntent)) {
+                return ActionResult(true, "Opened $url", elapsedSince(startedAt))
             }
         }
 
@@ -118,7 +201,7 @@ class IntentShortcutRunner(
             }
         }
 
-        // Generic installed app resolution via launcher activities
+        // Generic installed app resolution via launcher activities (with fuzzy matching).
         val match = findLauncherActivity(normalized)
         if (match != null) {
             val pkg = match.activityInfo.packageName
@@ -145,6 +228,99 @@ class IntentShortcutRunner(
         )
     }
 
+    /**
+     * Returns up to [limit] distinct launcher app display names for STT vocabulary biasing.
+     * Results are cached briefly to avoid repeated PackageManager queries on every utterance.
+     */
+    fun listTopAppNames(limit: Int = 30): List<String> {
+        val safeLimit = limit.coerceIn(1, 60)
+        val nowMs = SystemClock.elapsedRealtime()
+        val cached = cachedAppNames
+        if (cached.isNotEmpty() && (nowMs - cachedAppNamesAtMs) < APP_LIST_CACHE_TTL_MS) {
+            return cached.take(safeLimit)
+        }
+
+        val resolved = runCatching {
+            val pm = context.packageManager
+            val candidates = queryLauncherActivities(pm)
+            val seen = LinkedHashSet<String>()
+            for (info in candidates) {
+                val pkg = info.activityInfo?.packageName.orEmpty()
+                if (pkg == context.packageName) continue
+                val label = info.loadLabel(pm)?.toString()?.trim().orEmpty()
+                if (label.length in 2..32) {
+                    seen.add(label)
+                }
+            }
+            seen.sortedWith(
+                compareByDescending<String> { it.lowercase(Locale.US) in PRIORITY_STT_APPS }
+                    .thenBy { it.lowercase(Locale.US) },
+            )
+        }.getOrDefault(emptyList())
+
+        if (resolved.isNotEmpty()) {
+            cachedAppNames = resolved
+            cachedAppNamesAtMs = nowMs
+        }
+        return resolved.take(safeLimit)
+    }
+
+    private fun resolveSettingsPanel(normalized: String): Pair<String, String>? = when {
+        normalized == "display settings" || (normalized.contains("display") && normalized.contains("settings")) ->
+            Settings.ACTION_DISPLAY_SETTINGS to "Display Settings"
+        normalized == "wifi" || normalized == "wi-fi" || normalized == "wifi settings" || normalized == "wi-fi settings" ->
+            Settings.ACTION_WIFI_SETTINGS to "Wi-Fi Settings"
+        normalized == "bluetooth" || normalized == "bluetooth settings" ->
+            Settings.ACTION_BLUETOOTH_SETTINGS to "Bluetooth Settings"
+        normalized == "sound settings" || normalized == "volume settings" || (normalized.contains("sound") && normalized.contains("settings")) ->
+            Settings.ACTION_SOUND_SETTINGS to "Sound Settings"
+        normalized == "battery settings" || (normalized.contains("battery") && normalized.contains("settings")) ->
+            Intent.ACTION_POWER_USAGE_SUMMARY to "Battery Settings"
+        normalized == "accessibility settings" || (normalized.contains("accessibility") && normalized.contains("settings")) ->
+            Settings.ACTION_ACCESSIBILITY_SETTINGS to "Accessibility Settings"
+        normalized == "storage settings" || (normalized.contains("storage") && normalized.contains("settings")) ->
+            Settings.ACTION_INTERNAL_STORAGE_SETTINGS to "Storage Settings"
+        normalized == "location settings" || (normalized.contains("location") && normalized.contains("settings")) ->
+            Settings.ACTION_LOCATION_SOURCE_SETTINGS to "Location Settings"
+        normalized == "privacy settings" || (normalized.contains("privacy") && normalized.contains("settings")) ->
+            Settings.ACTION_PRIVACY_SETTINGS to "Privacy Settings"
+        normalized == "security settings" || (normalized.contains("security") && normalized.contains("settings")) ->
+            Settings.ACTION_SECURITY_SETTINGS to "Security Settings"
+        normalized == "app settings" || normalized == "apps settings" || normalized == "application settings" ->
+            Settings.ACTION_APPLICATION_SETTINGS to "App Settings"
+        normalized == "settings" || normalized == "system settings" ->
+            Settings.ACTION_SETTINGS to "Settings"
+        else -> null
+    }
+
+    private fun extractYoutubeQuery(raw: String, normalized: String): String? = when {
+        normalized == "youtube" || normalized == "you tube" -> ""
+        normalized.startsWith("youtube search ") -> raw.substring("youtube search ".length).trim()
+        normalized.startsWith("youtube search:") -> raw.substring("youtube search:".length).trim()
+        normalized.startsWith("youtube ") -> raw.substring("youtube ".length).trim()
+        normalized.startsWith("youtube:") -> raw.substring("youtube:".length).trim()
+        normalized.startsWith("search youtube for ") -> raw.substring("search youtube for ".length).trim()
+        normalized.startsWith("search youtube ") -> raw.substring("search youtube ".length).trim()
+        else -> null
+    }
+
+    private fun extractBrowserUrl(raw: String, normalized: String): Pair<String, Boolean>? {
+        val preferChrome = normalized.startsWith("chrome ") || normalized.startsWith("chrome:")
+        val candidate = when {
+            normalized.startsWith("chrome ") -> raw.substring("chrome ".length).trim()
+            normalized.startsWith("chrome:") -> raw.substring("chrome:".length).trim()
+            else -> raw
+        }
+        val lower = candidate.lowercase(Locale.US)
+        return when {
+            lower.startsWith("https://") || lower.startsWith("http://") -> candidate to preferChrome
+            lower.startsWith("www.") && !lower.contains(' ') -> "https://$candidate" to preferChrome
+            preferChrome && DOMAIN_PATTERN.matches(lower) -> "https://$candidate" to true
+            !preferChrome && DOMAIN_PATTERN.matches(lower) -> "https://$candidate" to false
+            else -> null
+        }
+    }
+
     private fun extractMapsQuery(raw: String, normalized: String): String? = when {
         normalized == "maps" || normalized == "google maps" -> ""
         normalized.startsWith("google maps ") -> raw.substring("google maps ".length).trim()
@@ -156,31 +332,80 @@ class IntentShortcutRunner(
 
     private fun findLauncherActivity(queryLower: String): ResolveInfo? {
         val pm = context.packageManager
+        val candidates = queryLauncherActivities(pm)
+        val compactQuery = compactKey(queryLower)
+        val queryTokens = queryLower.split(TOKEN_SPLIT_REGEX).filter { it.isNotBlank() }
+
+        var bestInfo: ResolveInfo? = null
+        var bestScore = Int.MAX_VALUE
+
+        for (info in candidates) {
+            val labelLower = info.loadLabel(pm)?.toString()?.trim()?.lowercase(Locale.US).orEmpty()
+            val pkgLower = info.activityInfo?.packageName?.lowercase(Locale.US).orEmpty()
+            val compactLabel = compactKey(labelLower)
+
+            val score = when {
+                labelLower == queryLower || pkgLower == queryLower -> 0
+                compactQuery.isNotEmpty() && compactLabel == compactQuery -> 1
+                labelLower.startsWith(queryLower) -> 10 + (labelLower.length - queryLower.length).coerceAtLeast(0)
+                compactQuery.isNotEmpty() && compactLabel.startsWith(compactQuery) ->
+                    20 + (compactLabel.length - compactQuery.length).coerceAtLeast(0)
+                queryTokens.size > 1 && queryTokens.all { tok -> labelLower.contains(tok) || pkgLower.contains(tok) } ->
+                    30 + labelLower.length
+                labelLower.contains(queryLower) -> 40 + labelLower.length
+                pkgLower.contains(compactQuery.ifEmpty { queryLower }) -> 50 + pkgLower.length
+                compactQuery.length >= 4 && compactLabel.isNotEmpty() -> {
+                    val maxDist = if (compactQuery.length >= 7) 2 else 1
+                    val dist = boundedLevenshtein(compactQuery, compactLabel, maxDist)
+                    if (dist <= maxDist) 70 + dist * 10 + abs(compactLabel.length - compactQuery.length) else Int.MAX_VALUE
+                }
+                else -> Int.MAX_VALUE
+            }
+
+            if (score < bestScore) {
+                bestScore = score
+                bestInfo = info
+                if (bestScore == 0) return bestInfo
+            }
+        }
+        return bestInfo
+    }
+
+    private fun queryLauncherActivities(pm: PackageManager): List<ResolveInfo> {
         val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val candidates: List<ResolveInfo> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.queryIntentActivities(launcherIntent, PackageManager.ResolveInfoFlags.of(0L))
         } else {
             @Suppress("DEPRECATION")
             pm.queryIntentActivities(launcherIntent, 0)
         }
+    }
 
-        var startsWithMatch: ResolveInfo? = null
-        var containsMatch: ResolveInfo? = null
+    private fun compactKey(input: String): String =
+        input.filter { it.isLetterOrDigit() }
 
-        for (info in candidates) {
-            val labelLower = info.loadLabel(pm)?.toString()?.trim()?.lowercase(Locale.US).orEmpty()
-            val pkgLower = info.activityInfo?.packageName?.lowercase(Locale.US).orEmpty()
-            if (labelLower == queryLower || pkgLower == queryLower) {
-                return info
+    private fun boundedLevenshtein(a: String, b: String, maxDistance: Int): Int {
+        if (abs(a.length - b.length) > maxDistance) return maxDistance + 1
+        var prev = IntArray(b.length + 1) { it }
+        var curr = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            curr[0] = i
+            var rowMin = i
+            for (j in 1..b.length) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                val cell = min(
+                    min(prev[j] + 1, curr[j - 1] + 1),
+                    prev[j - 1] + cost,
+                )
+                curr[j] = cell
+                if (cell < rowMin) rowMin = cell
             }
-            if (startsWithMatch == null && labelLower.startsWith(queryLower)) {
-                startsWithMatch = info
-            }
-            if (containsMatch == null && (labelLower.contains(queryLower) || pkgLower.contains(queryLower))) {
-                containsMatch = info
-            }
+            if (rowMin > maxDistance) return maxDistance + 1
+            val swap = prev
+            prev = curr
+            curr = swap
         }
-        return startsWithMatch ?: containsMatch
+        return prev[b.length]
     }
 
     private fun tryStart(intent: Intent): Boolean = runCatching {
@@ -193,6 +418,38 @@ class IntentShortcutRunner(
 
     companion object {
         private const val GOOGLE_MAPS_PACKAGE = "com.google.android.apps.maps"
+        private const val YOUTUBE_PACKAGE = "com.google.android.youtube"
+        private const val CHROME_PACKAGE = "com.android.chrome"
         private const val FIXTURE_ACTIVITY_CLASS = "com.skydive.mobile.ui.FixtureActivity"
+        private const val APP_LIST_CACHE_TTL_MS = 60_000L
+
+        private val TOKEN_SPLIT_REGEX = Regex("[\\s._-]+")
+        private val DOMAIN_PATTERN = Regex("^[a-z0-9-]+(\\.[a-z0-9-]+)+(/\\S*)?$")
+        private val SAFE_SETTINGS_ACTION_PATTERN = Regex("^android\\.settings\\.[A-Za-z0-9_.]+$")
+
+        /**
+         * Allowlist check for deepLinkUri before firing ACTION_VIEW or settings Intent actions.
+         * Allows https://, http://, geo:, and android.settings.* actions only; rejects
+         * dangerous or unknown schemes (tel:, sms:, upi:, mailto:, intent:, etc.).
+         */
+        fun isSafeDeepLink(uriOrAction: String): Boolean {
+            val trimmed = uriOrAction.trim()
+            if (trimmed.isEmpty()) return false
+            val lower = trimmed.lowercase(Locale.US)
+            return when {
+                lower.startsWith("https://") -> true
+                lower.startsWith("http://") -> true
+                lower.startsWith("geo:") -> true
+                trimmed.startsWith("android.settings.") && SAFE_SETTINGS_ACTION_PATTERN.matches(trimmed) -> true
+                else -> false
+            }
+        }
+
+        private val PRIORITY_STT_APPS = setOf(
+            "youtube", "chrome", "gmail", "maps", "google maps", "whatsapp", "spotify",
+            "instagram", "messages", "phone", "settings", "camera", "photos", "calendar",
+            "clock", "calculator", "uber", "slack", "telegram", "discord", "netflix",
+            "amazon", "drive", "docs", "contacts",
+        )
     }
 }

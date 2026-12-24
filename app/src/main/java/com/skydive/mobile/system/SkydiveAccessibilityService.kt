@@ -19,10 +19,13 @@ import com.skydive.mobile.core.model.OverlayRenderer
 import com.skydive.mobile.core.model.UiNode
 import com.skydive.mobile.core.model.UiRect
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 
 /**
@@ -45,6 +48,10 @@ class SkydiveAccessibilityService : AccessibilityService() {
     )
     private val lastNodeLocators = ConcurrentHashMap<Int, NodeLocator>()
 
+    val lastUiChangeEpochMs = AtomicLong(0L)
+    val uiChangeVersion = AtomicLong(0L)
+    val lastWindowPackage = AtomicReference("")
+
     @Volatile
     private var consumedVolumeDown: Boolean = false
 
@@ -60,9 +67,86 @@ class SkydiveAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        val pkg = event.packageName?.toString().orEmpty()
         if (event.isPassword && isActivelyRunning()) {
-            val pkg = event.packageName?.toString().orEmpty()
             onSecureScreenDetected?.invoke(pkg, "Password input detected")
+        }
+
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                lastUiChangeEpochMs.set(System.currentTimeMillis())
+                uiChangeVersion.incrementAndGet()
+                if (pkg.isNotBlank() && pkg != packageName) {
+                    lastWindowPackage.set(pkg)
+                }
+            }
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+            AccessibilityEvent.TYPE_VIEW_SCROLLED,
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED,
+            -> {
+                lastUiChangeEpochMs.set(System.currentTimeMillis())
+                uiChangeVersion.incrementAndGet()
+            }
+        }
+    }
+
+    /**
+     * Event-driven UI settle waiter that returns as soon as the UI stops mutating for
+     * [quietWindowMs] (and captured video frames stabilize when screen capture is active),
+     * bounded between [minWaitMs] and [maxWaitMs].
+     */
+    suspend fun waitForUiSettle(
+        minWaitMs: Long,
+        quietWindowMs: Long,
+        maxWaitMs: Long,
+        expectPackageChangeFrom: String? = null,
+    ) {
+        val safeMin = minWaitMs.coerceAtLeast(0L)
+        val safeQuiet = quietWindowMs.coerceAtLeast(80L)
+        val safeMax = maxWaitMs.coerceAtLeast(safeMin)
+        val startMs = System.currentTimeMillis()
+
+        if (safeMin > 0L) {
+            delay(safeMin)
+        }
+
+        var lastFrameHash = ScreenCaptureService.latestFrame()?.frameHash
+        var stableFramePolls = 0
+
+        while (true) {
+            val nowMs = System.currentTimeMillis()
+            if ((nowMs - startMs) >= safeMax) {
+                break
+            }
+
+            val quietElapsed = nowMs - lastUiChangeEpochMs.get()
+            val packageSatisfied = if (expectPackageChangeFrom.isNullOrBlank()) {
+                true
+            } else {
+                val activePkg = lastWindowPackage.get().ifBlank { currentForegroundPackage() }
+                activePkg.isNotBlank() && activePkg != expectPackageChangeFrom
+            }
+
+            val frameStable = if (ScreenCaptureService.isRunning) {
+                val currentHash = ScreenCaptureService.latestFrame()?.frameHash
+                if (currentHash != null && currentHash == lastFrameHash) {
+                    stableFramePolls++
+                } else {
+                    lastFrameHash = currentHash
+                    stableFramePolls = 0
+                }
+                stableFramePolls >= 2
+            } else {
+                true
+            }
+
+            if (packageSatisfied && quietElapsed >= safeQuiet && frameStable) {
+                break
+            }
+
+            val remainingMs = safeMax - (System.currentTimeMillis() - startMs)
+            if (remainingMs <= 0L) break
+            delay(SETTLE_POLL_INTERVAL_MS.coerceAtMost(remainingMs))
         }
     }
 
@@ -156,6 +240,17 @@ class SkydiveAccessibilityService : AccessibilityService() {
             } else {
                 runCatching { node.contentDescription?.toString()?.trim().orEmpty() }.getOrDefault("")
             }
+            val effectiveText = if (rawText.isEmpty() && rawDesc.isEmpty() && visible && (clickable || checkable) && !isPwd && !isSens) {
+                val (mergedLabel, descendantSensitive) = collectDescendantLabels(node)
+                if (descendantSensitive) {
+                    hasSensitiveNode = true
+                    ""
+                } else {
+                    mergedLabel
+                }
+            } else {
+                rawText
+            }
             val viewId = runCatching { node.viewIdResourceName.orEmpty() }.getOrDefault("")
             val className = runCatching { node.className?.toString().orEmpty() }.getOrDefault("")
 
@@ -165,7 +260,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
 
             val shouldInclude = visible &&
                 captured.size < maxNodes &&
-                (clickable || editable || scrollable || checkable || rawText.isNotEmpty() || rawDesc.isNotEmpty())
+                (clickable || editable || scrollable || checkable || effectiveText.isNotEmpty() || rawDesc.isNotEmpty())
 
             if (shouldInclude) {
                 val id = captured.size + 1
@@ -173,7 +268,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
                 captured.add(
                     UiNode(
                         id = id,
-                        text = rawText,
+                        text = effectiveText,
                         contentDesc = rawDesc,
                         viewId = viewId,
                         className = className,
@@ -221,6 +316,54 @@ class SkydiveAccessibilityService : AccessibilityService() {
         }
 
         return Triple(packageName, captured, hasSensitiveNode)
+    }
+
+    /**
+     * Collects concise child text/contentDescription labels for clickable containers
+     * (e.g., Compose/RecyclerView cards) whose own text/description is empty.
+     */
+    private fun collectDescendantLabels(container: AccessibilityNodeInfo): Pair<String, Boolean> {
+        val labels = LinkedHashSet<String>()
+        var sensitiveFound = false
+        var visited = 0
+
+        fun walk(node: AccessibilityNodeInfo, depth: Int) {
+            if (depth > DESCENDANT_LABEL_MAX_DEPTH || visited >= DESCENDANT_LABEL_MAX_NODES || labels.size >= DESCENDANT_LABEL_MAX_COUNT) {
+                return
+            }
+            val childCount = runCatching { node.childCount }.getOrDefault(0)
+            for (i in 0 until childCount) {
+                if (visited >= DESCENDANT_LABEL_MAX_NODES || labels.size >= DESCENDANT_LABEL_MAX_COUNT) break
+                val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                visited++
+                try {
+                    val childPwd = runCatching { child.isPassword }.getOrDefault(false)
+                    val childSens = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        runCatching { child.isAccessibilityDataSensitive }.getOrDefault(false)
+                    } else {
+                        false
+                    }
+                    if (childPwd || childSens) {
+                        sensitiveFound = true
+                        continue
+                    }
+
+                    val t = runCatching { child.text?.toString()?.trim().orEmpty() }.getOrDefault("")
+                    val d = runCatching { child.contentDescription?.toString()?.trim().orEmpty() }.getOrDefault("")
+                    val picked = t.ifEmpty { d }
+                    if (picked.isNotEmpty()) {
+                        labels.add(picked.take(40))
+                    }
+                    walk(child, depth + 1)
+                } finally {
+                    recycleLegacy(child)
+                }
+            }
+        }
+
+        walk(container, 1)
+        val merged = labels.joinToString(" · ").take(DESCENDANT_LABEL_MAX_CHARS)
+        return merged to sensitiveFound
     }
 
     suspend fun performTap(x: Int, y: Int, durationMs: Long = 60L): ActionResult {
@@ -587,6 +730,11 @@ class SkydiveAccessibilityService : AccessibilityService() {
     companion object {
         private const val MAX_TRAVERSAL_NODES = 400
         private const val MAX_TRAVERSAL_DEPTH = 24
+        private const val SETTLE_POLL_INTERVAL_MS = 80L
+        private const val DESCENDANT_LABEL_MAX_DEPTH = 4
+        private const val DESCENDANT_LABEL_MAX_NODES = 24
+        private const val DESCENDANT_LABEL_MAX_COUNT = 4
+        private const val DESCENDANT_LABEL_MAX_CHARS = 80
 
         @Volatile
         var instance: SkydiveAccessibilityService? = null
