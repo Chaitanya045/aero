@@ -76,6 +76,16 @@ class AgentSessionController(
         _snapshot.update { it.copy(activeSttLabel = label) }
     }
 
+    fun setWakeWordConfig(enabled: Boolean, name: String) {
+        val cleaned = name.trim().ifEmpty { "Aero" }
+        _snapshot.update {
+            it.copy(
+                wakeWordEnabled = enabled,
+                wakeWordName = cleaned,
+            )
+        }
+    }
+
     fun updateSystemStatus(
         accessibilityConnected: Boolean,
         screenCaptureActive: Boolean,

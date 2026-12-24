@@ -18,6 +18,7 @@ interface MainAppHost {
     fun setMode(mode: ExecutionMode)
     fun setModel(modelId: String)
     fun setSttBackend(backend: SttBackend) {}
+    fun setWakeWordConfig(enabled: Boolean, name: String) {}
     fun hardStop(reason: String)
     fun startScreenCapture(resultCode: Int, data: Intent)
     fun stopScreenCapture()

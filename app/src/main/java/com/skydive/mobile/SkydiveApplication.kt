@@ -22,6 +22,7 @@ import com.skydive.mobile.system.ScreenCaptureService
 import com.skydive.mobile.system.SkydiveAccessibilityService
 import com.skydive.mobile.system.SkydiveImeService
 import com.skydive.mobile.system.VoiceCoordinator
+import com.skydive.mobile.system.WakeWordService
 import com.skydive.mobile.ui.ConfigStore
 import com.skydive.mobile.ui.FixtureActivity
 import com.skydive.mobile.ui.MainAppHost
@@ -111,10 +112,19 @@ class SkydiveApplication : Application(), MainAppHost {
         sessionController.setMode(configStore.executionMode)
         sessionController.setActiveModel(configStore.modelId)
         sessionController.setActiveSttLabel(configStore.sttBackend.shortLabel)
+        sessionController.setWakeWordConfig(configStore.wakeWordEnabled, configStore.wakeWordName)
 
         wireSystemCallbacks()
         observeOverlayUpdates()
         refreshSystemStatus()
+
+        if (configStore.wakeWordEnabled && hasRecordAudioPermission()) {
+            runCatching {
+                WakeWordService.start(this, configStore.wakeWordName)
+            }.onFailure { err ->
+                Log.w(TAG, "Deferred wake-word service start until app is foregrounded", err)
+            }
+        }
     }
 
     private fun wireSystemCallbacks() {
@@ -150,12 +160,39 @@ class SkydiveApplication : Application(), MainAppHost {
                 reason = "Banking/private screen detected — paused for your privacy",
             )
         }
+
+        WakeWordService.onWakeTriggered = { trailingCommand ->
+            if (trailingCommand.isNotBlank()) {
+                submitCommand(trailingCommand)
+            } else {
+                startVoiceListen()
+            }
+        }
+        WakeWordService.onStoppedByUser = {
+            configStore.wakeWordEnabled = false
+            sessionController.setWakeWordConfig(false, configStore.wakeWordName)
+        }
     }
 
     private fun observeOverlayUpdates() {
         appScope.launch {
             sessionController.snapshot.collect { snap ->
                 overlayManager.renderSnapshot(snap)
+                val state = snap.state
+                when {
+                    state is AgentState.Thinking ||
+                        state is AgentState.Acting ||
+                        (state is AgentState.Listening && state.isMicActive) -> {
+                        WakeWordService.pauseForActiveSession()
+                    }
+
+                    state is AgentState.Idle ||
+                        (state is AgentState.Listening && !state.isMicActive) -> {
+                        if (configStore.wakeWordEnabled && WakeWordService.isRunning) {
+                            WakeWordService.resumeAfterActiveSession()
+                        }
+                    }
+                }
             }
         }
         appScope.launch {
@@ -197,6 +234,33 @@ class SkydiveApplication : Application(), MainAppHost {
         sessionController.setActiveSttLabel(backend.shortLabel)
     }
 
+    override fun setWakeWordConfig(enabled: Boolean, name: String) {
+        configStore.wakeWordEnabled = enabled
+        configStore.wakeWordName = name
+        val effectiveName = configStore.wakeWordName
+        sessionController.setWakeWordConfig(enabled, effectiveName)
+
+        if (enabled) {
+            if (hasRecordAudioPermission()) {
+                if (WakeWordService.isRunning) {
+                    WakeWordService.updateWakeName(this, effectiveName)
+                    val state = sessionController.snapshot.value.state
+                    if (state is AgentState.Idle || (state is AgentState.Listening && !state.isMicActive)) {
+                        WakeWordService.resumeAfterActiveSession()
+                    }
+                } else {
+                    runCatching {
+                        WakeWordService.start(this, effectiveName)
+                    }.onFailure { err ->
+                        Log.w(TAG, "Unable to start WakeWordService", err)
+                    }
+                }
+            }
+        } else {
+            WakeWordService.stop(this)
+        }
+    }
+
     override fun hardStop(reason: String) {
         voiceCoordinator.stopListening()
         voiceCoordinator.stopSpeaking()
@@ -214,15 +278,12 @@ class SkydiveApplication : Application(), MainAppHost {
     }
 
     override fun startVoiceListen() {
-        val hasMic = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.RECORD_AUDIO,
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!hasMic) {
+        if (!hasRecordAudioPermission()) {
             sessionController.showStatus("Allow Microphone permission in AERO app")
             return
         }
 
+        WakeWordService.pauseForActiveSession()
         sessionController.startListeningSession("Listening...")
         voiceCoordinator.startListening(
             onPartial = { partial ->
@@ -267,6 +328,20 @@ class SkydiveApplication : Application(), MainAppHost {
 
     override fun onMainActivityForegroundChanged() {
         overlayManager.onMainActivityForegroundChanged()
+        if (configStore.wakeWordEnabled && !WakeWordService.isRunning && hasRecordAudioPermission()) {
+            runCatching {
+                WakeWordService.start(this, configStore.wakeWordName)
+            }.onFailure { err ->
+                Log.w(TAG, "Unable to start WakeWordService on foreground transition", err)
+            }
+        }
+    }
+
+    private fun hasRecordAudioPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
     }
 
     override fun approvePendingConfirm() {

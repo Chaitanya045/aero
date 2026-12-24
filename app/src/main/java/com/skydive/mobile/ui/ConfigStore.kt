@@ -99,6 +99,26 @@ class ConfigStore(context: Context) {
             prefs.edit().putBoolean(KEY_ONBOARDING_COMPLETED, value).apply()
         }
 
+    var wakeWordEnabled: Boolean
+        get() = prefs.getBoolean(KEY_WAKE_WORD_ENABLED, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_WAKE_WORD_ENABLED, value).apply()
+        }
+
+    var wakeWordName: String
+        get() {
+            val saved = prefs.getString(KEY_WAKE_WORD_NAME, null)?.trim()
+            return if (!saved.isNullOrEmpty()) saved else DEFAULT_WAKE_WORD
+        }
+        set(value) {
+            val cleaned = value.trim().take(24)
+            if (cleaned.isEmpty()) {
+                prefs.edit().remove(KEY_WAKE_WORD_NAME).apply()
+            } else {
+                prefs.edit().putString(KEY_WAKE_WORD_NAME, cleaned).apply()
+            }
+        }
+
     fun clearApiKeyOverride() {
         prefs.edit().remove(KEY_API_KEY).apply()
     }
@@ -120,5 +140,8 @@ class ConfigStore(context: Context) {
         private const val KEY_MODEL_ID = "model_id"
         private const val KEY_EXECUTION_MODE = "execution_mode"
         private const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
+        private const val KEY_WAKE_WORD_ENABLED = "wake_word_enabled"
+        private const val KEY_WAKE_WORD_NAME = "wake_word_name"
+        const val DEFAULT_WAKE_WORD = "Aero"
     }
 }

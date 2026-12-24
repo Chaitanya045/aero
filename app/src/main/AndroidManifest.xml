@@ -54,6 +54,11 @@
             android:foregroundServiceType="mediaProjection|microphone" />
 
         <service
+            android:name=".system.WakeWordService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+
+        <service
             android:name=".system.SkydiveImeService"
             android:exported="true"
             android:label="@string/ime_label"

@@ -54,6 +54,8 @@ data class SessionSnapshot(
     val mode: ExecutionMode = ExecutionMode.ACT,
     val activeModelId: String = OpenCodeGoModels.DEFAULT_VISION_MODEL,
     val activeSttLabel: String = "Cloud Voice AI",
+    val wakeWordEnabled: Boolean = false,
+    val wakeWordName: String = "Aero",
     val activeGoal: String? = null,
     val currentStepIndex: Int = 0,
     val maxSteps: Int = 0,
