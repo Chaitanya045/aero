@@ -225,7 +225,7 @@ class MainActivity : AppCompatActivity() {
         }
         titleCol.addView(
             TextView(this).apply {
-                text = "Skydive Mobile"
+                text = "AERO"
                 setTextColor(Color.WHITE)
                 textSize = 24f
                 typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
@@ -233,7 +233,7 @@ class MainActivity : AppCompatActivity() {
         )
         titleCol.addView(
             TextView(this).apply {
-                text = "Hands-free screen assistant"
+                text = "Android Edge Real-time Operator"
                 setTextColor(COLOR_TEXT_MUTED)
                 textSize = 14f
             },
@@ -320,7 +320,7 @@ class MainActivity : AppCompatActivity() {
             runCatching {
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             }.onFailure {
-                toast("Open Settings > Accessibility > Skydive Mobile")
+                toast("Open Settings > Accessibility > AERO")
             }
         }
         a11yStatusBadge = a11yBadge
@@ -360,7 +360,7 @@ class MainActivity : AppCompatActivity() {
         }
         sideloadHelpPanel.addView(
             TextView(this).apply {
-                text = "If Android grays out Skydive in Accessibility:\n" +
+                text = "If Android grays out AERO in Accessibility:\n" +
                     "1. Tap Open App Info below.\n" +
                     "2. Tap the 3-dot menu (⋮) in the top-right corner.\n" +
                     "3. Tap Allow restricted settings, then enable Accessibility."

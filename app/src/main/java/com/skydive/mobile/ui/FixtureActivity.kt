@@ -78,7 +78,7 @@ class FixtureActivity : AppCompatActivity() {
             ).apply { bottomMargin = dp(16) }
         }
         headerTitle = TextView(this).apply {
-            text = "Skydive Test Lab"
+            text = "AERO Test Lab"
             textSize = 22f
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -108,7 +108,7 @@ class FixtureActivity : AppCompatActivity() {
             },
         )
         statusText = TextView(this).apply {
-            text = "Ready — tap any control or test Skydive commands here."
+            text = "Ready — tap any control or test AERO commands here."
             setTextColor(Color.WHITE)
             textSize = 15f
             setPadding(0, dp(4), 0, 0)

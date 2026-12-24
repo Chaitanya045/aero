@@ -51,15 +51,15 @@ class IntentShortcutRunner(
         }
 
         // Fast-path: Test Lab / FixtureActivity
-        if (normalized == "test lab" || normalized == "fixture" || normalized == "skydive test lab") {
+        if (normalized == "test lab" || normalized == "fixture" || normalized == "aero test lab" || normalized == "skydive test lab") {
             val fixtureIntent = Intent().apply {
                 setClassName(context.packageName, FIXTURE_ACTIVITY_CLASS)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             return if (tryStart(fixtureIntent)) {
-                ActionResult(true, "Opened Skydive Test Lab", elapsedSince(startedAt))
+                ActionResult(true, "Opened AERO Test Lab", elapsedSince(startedAt))
             } else {
-                ActionResult(false, "Unable to launch Skydive Test Lab", elapsedSince(startedAt))
+                ActionResult(false, "Unable to launch AERO Test Lab", elapsedSince(startedAt))
             }
         }
 

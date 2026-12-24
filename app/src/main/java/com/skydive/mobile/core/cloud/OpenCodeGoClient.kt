@@ -294,7 +294,7 @@ class OpenCodeGoClient(
     }
 
     private fun buildSystemPrompt(mode: ExecutionMode): String = buildString {
-        append("You are SkyDive Mobile, an Android voice-and-vision assistant. ")
+        append("You are AERO (Android Edge Real-time Operator), an Android voice-and-vision assistant. ")
         append("Choose exactly one tool call for the next step. ")
         append("Prefer referencing an exact [id] node_id from the UI tree whenever available; ")
         append("otherwise provide normalized 0-999 coordinates (x, y) relative to the screen. ")

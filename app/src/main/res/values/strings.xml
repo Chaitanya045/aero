@@ -1,7 +1,7 @@
 <resources>
-    <string name="app_name">Skydive Mobile</string>
-    <string name="fixture_title">Skydive Test Lab</string>
-    <string name="accessibility_service_label">Skydive Assistant Control</string>
+    <string name="app_name">AERO</string>
+    <string name="fixture_title">AERO Test Lab</string>
+    <string name="accessibility_service_label">AERO Assistant Control</string>
     <string name="accessibility_service_description">Reads on-screen buttons, shows floating Guide Mode highlights, and runs user-approved taps and swipes.</string>
-    <string name="ime_label">Skydive Atomic Keyboard</string>
+    <string name="ime_label">AERO Atomic Keyboard</string>
 </resources>

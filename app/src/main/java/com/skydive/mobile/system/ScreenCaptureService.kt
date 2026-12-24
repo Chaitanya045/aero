@@ -153,10 +153,10 @@ class ScreenCaptureService : Service() {
         if (existing != null) return
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "Skydive Screen Capture",
+            "AERO Screen Capture",
             NotificationManager.IMPORTANCE_LOW,
         ).apply {
-            description = "Active while Skydive observes the screen for assistant tasks."
+            description = "Active while AERO observes the screen for assistant tasks."
             setShowBadge(false)
         }
         manager.createNotificationChannel(channel)
@@ -175,7 +175,7 @@ class ScreenCaptureService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
-            .setContentTitle("Skydive screen vision active")
+            .setContentTitle("AERO screen vision active")
             .setContentText("Tap Stop to end screen capture immediately.")
             .setOngoing(true)
             .setSilent(true)

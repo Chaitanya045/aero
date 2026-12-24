@@ -310,7 +310,7 @@ class SkydiveOverlayManager(
                 )
             }
             elevation = dp(ctx, 6).toFloat()
-            contentDescription = "Wake Skydive Assistant"
+            contentDescription = "Wake AERO Assistant"
         }
 
         val accentBar = View(ctx).apply {
@@ -451,7 +451,7 @@ class SkydiveOverlayManager(
                 setStroke(dp(ctx, 3), withAlpha(Color.WHITE, 190))
             }
             elevation = dp(ctx, 6).toFloat()
-            contentDescription = "Skydive Voice Orb"
+            contentDescription = "AERO Voice Orb"
             setOnClickListener {
                 if (state is AgentState.Listening) {
                     onCollapseToIdle()

@@ -313,7 +313,7 @@ class SafetyGate {
 
     private fun formatAppLabel(packageName: String): String {
         if (packageName.isBlank()) return "Current App"
-        if (packageName.equals(OWN_PACKAGE_NAME, ignoreCase = true)) return "SkyDive Test Lab"
+        if (packageName.equals(OWN_PACKAGE_NAME, ignoreCase = true)) return "AERO Test Lab"
         val segment = packageName
             .split('.')
             .lastOrNull { it.isNotBlank() && it !in GENERIC_PACKAGE_SEGMENTS }

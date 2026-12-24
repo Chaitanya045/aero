@@ -246,7 +246,7 @@ class AndroidDeviceDriver(
 
     private fun accessibilityUnavailableResult(startedAtMs: Long): ActionResult = ActionResult(
         succeeded = false,
-        message = "Skydive Accessibility Service is not connected",
+        message = "AERO Accessibility Service is not connected",
         dispatchMs = elapsedSince(startedAtMs),
     )
 

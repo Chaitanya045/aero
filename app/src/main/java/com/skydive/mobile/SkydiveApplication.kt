@@ -186,7 +186,7 @@ class SkydiveApplication : Application(), MainAppHost {
             Manifest.permission.RECORD_AUDIO,
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasMic) {
-            sessionController.wakeListening("Allow Microphone permission in Skydive app")
+            sessionController.wakeListening("Allow Microphone permission in AERO app")
             return
         }
 

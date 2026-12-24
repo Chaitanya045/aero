@@ -19,5 +19,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "skydive-mobile"
+rootProject.name = "aero"
 include(":app")
