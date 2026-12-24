@@ -1,0 +1,656 @@
+package com.skydive.mobile.core.cloud
+
+import com.skydive.mobile.core.model.CloudConfig
+import com.skydive.mobile.core.model.CloudPlanResult
+import com.skydive.mobile.core.model.CloudPlanner
+import com.skydive.mobile.core.model.ExecutionMode
+import com.skydive.mobile.core.model.ScreenSnapshot
+import com.skydive.mobile.core.model.ScrollDirection
+import com.skydive.mobile.core.model.UiAction
+import com.skydive.mobile.core.model.UiRect
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.floatOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
+import okhttp3.Call
+import okhttp3.EventListener
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
+import java.util.Base64
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
+
+/**
+ * OpenCode Go OpenAI-compatible multimodal tool-calling cloud planner (Tier 1).
+ * Pure Kotlin + OkHttp + kotlinx.serialization (zero Android framework imports).
+ */
+class OpenCodeGoClient(
+    private val configProvider: () -> CloudConfig,
+    private val httpClient: OkHttpClient = defaultHttpClient(),
+    val sessionId: String = "ses_${UUID.randomUUID().toString().replace("-", "").take(16)}",
+) : CloudPlanner {
+
+    constructor(
+        config: CloudConfig,
+        httpClient: OkHttpClient = defaultHttpClient(),
+    ) : this(configProvider = { config }, httpClient = httpClient)
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+    }
+
+    override suspend fun planNextAction(
+        userCommand: String,
+        snapshot: ScreenSnapshot,
+        mode: ExecutionMode,
+        history: List<String>,
+    ): CloudPlanResult = withContext(Dispatchers.IO) {
+        val config = configProvider()
+        if (!config.isConfigured) {
+            return@withContext CloudPlanResult(
+                action = UiAction.SpeakOnly("Cloud planner is not configured. Add your OpenCode Go API key in Settings."),
+                spokenReply = "Cloud planner is not configured.",
+                modelId = config.modelId,
+                transportMs = 0L,
+                inferenceMs = 0L,
+                estimatedCostUsd = 0.0,
+                rawError = "Missing OpenCode Go API key",
+            )
+        }
+
+        val payload = buildPlanPayload(
+            modelId = config.modelId,
+            userCommand = userCommand,
+            snapshot = snapshot,
+            mode = mode,
+            history = history,
+        )
+
+        val timing = CallTimingTracker()
+        val timedClient = httpClient.newBuilder().eventListener(timing).build()
+        val request = buildChatRequest(config, payload.toString())
+
+        val startedNs = System.nanoTime()
+        try {
+            timedClient.newCall(request).execute().use { response ->
+                val bodyText = response.body?.string().orEmpty()
+                val totalMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
+                val (transportMs, inferenceMs) = timing.computeSplit(totalMs)
+
+                if (!response.isSuccessful) {
+                    val err = "HTTP ${response.code}: ${bodyText.take(240)}"
+                    return@withContext CloudPlanResult(
+                        action = UiAction.SpeakOnly("Cloud planner returned an error (${response.code})."),
+                        spokenReply = "Cloud planner returned an error.",
+                        modelId = config.modelId,
+                        transportMs = transportMs,
+                        inferenceMs = inferenceMs,
+                        estimatedCostUsd = 0.0,
+                        rawError = err,
+                    )
+                }
+
+                parseCompletionResponse(
+                    bodyText = bodyText,
+                    snapshot = snapshot,
+                    fallbackModelId = config.modelId,
+                    transportMs = transportMs,
+                    inferenceMs = inferenceMs,
+                )
+            }
+        } catch (ex: Exception) {
+            val totalMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
+            CloudPlanResult(
+                action = UiAction.SpeakOnly("Could not reach cloud planner: ${ex.message ?: "network error"}"),
+                spokenReply = "Could not reach cloud planner.",
+                modelId = config.modelId,
+                transportMs = totalMs,
+                inferenceMs = 0L,
+                estimatedCostUsd = 0.0,
+                rawError = ex.message ?: ex::class.java.simpleName,
+            )
+        }
+    }
+
+    /**
+     * Lightweight 16-token live key verification ping for the Settings screen.
+     */
+    suspend fun testConnection(): Result<Pair<String, Long>> = withContext(Dispatchers.IO) {
+        val config = configProvider()
+        if (!config.isConfigured) {
+            return@withContext Result.failure(IllegalStateException("OpenCode Go API key is not configured"))
+        }
+
+        val payload = buildJsonObject {
+            put("model", config.modelId)
+            put("max_tokens", 16)
+            put("temperature", 0.0)
+            putJsonArray("messages") {
+                addJsonObject {
+                    put("role", "user")
+                    put("content", "Reply with exactly OK")
+                }
+            }
+        }
+
+        val request = buildChatRequest(config, payload.toString())
+        val startedNs = System.nanoTime()
+        try {
+            httpClient.newCall(request).execute().use { response ->
+                val latencyMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
+                val bodyText = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    return@withContext Result.failure(
+                        IOException("HTTP ${response.code}: ${bodyText.take(200)}"),
+                    )
+                }
+                val root = json.parseToJsonElement(bodyText).jsonObject
+                val reply = root["choices"]
+                    ?.jsonArray
+                    ?.firstOrNull()
+                    ?.jsonObject
+                    ?.get("message")
+                    ?.jsonObject
+                    ?.get("content")
+                    ?.jsonPrimitive
+                    ?.contentOrNull
+                    ?.trim()
+                    ?.ifBlank { "OK" }
+                    ?: "OK"
+                Result.success(reply to latencyMs)
+            }
+        } catch (ex: Exception) {
+            Result.failure(ex)
+        }
+    }
+
+    private fun buildChatRequest(config: CloudConfig, jsonBody: String): Request {
+        val url = "${config.baseUrl.trimEnd('/')}/chat/completions"
+        val requestId = "req_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+        return Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer ${config.apiKey.trim()}")
+            .header("Content-Type", "application/json")
+            .header("x-opencode-session", sessionId)
+            .header("x-opencode-request", requestId)
+            .header("User-Agent", "opencode/1.0")
+            .post(jsonBody.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+    }
+
+    private fun buildPlanPayload(
+        modelId: String,
+        userCommand: String,
+        snapshot: ScreenSnapshot,
+        mode: ExecutionMode,
+        history: List<String>,
+    ): JsonObject = buildJsonObject {
+        put("model", modelId)
+        put("temperature", 0.1)
+        put("max_tokens", 512)
+        put("tool_choice", "auto")
+
+        putJsonArray("messages") {
+            addJsonObject {
+                put("role", "system")
+                put("content", buildSystemPrompt(mode))
+            }
+            addJsonObject {
+                put("role", "user")
+                val textPrompt = buildUserPrompt(userCommand, snapshot, mode, history)
+                val jpeg = snapshot.jpegBytes
+                if (jpeg != null && jpeg.isNotEmpty()) {
+                    val encoded = Base64.getEncoder().encodeToString(jpeg)
+                    putJsonArray("content") {
+                        addJsonObject {
+                            put("type", "text")
+                            put("text", textPrompt)
+                        }
+                        addJsonObject {
+                            put("type", "image_url")
+                            putJsonObject("image_url") {
+                                put("url", "data:image/jpeg;base64,$encoded")
+                            }
+                        }
+                    }
+                } else {
+                    put("content", textPrompt)
+                }
+            }
+        }
+
+        put("tools", buildToolDefinitions())
+    }
+
+    private fun buildSystemPrompt(mode: ExecutionMode): String = buildString {
+        append("You are SkyDive Mobile, an Android voice-and-vision assistant. ")
+        append("Choose exactly one tool call for the next step. ")
+        append("Prefer referencing an exact [id] node_id from the UI tree whenever available; ")
+        append("otherwise provide normalized 0-999 coordinates (x, y) relative to the screen. ")
+        append("Prefer open_app for launching apps, tap/type_text/scroll for UI actions, ")
+        append("guide_highlight to point at elements without clicking, and speak_only to answer questions. ")
+        if (mode == ExecutionMode.GUIDE) {
+            append("CURRENT MODE IS GUIDE: NEVER call mutating tools; ONLY call guide_highlight or speak_only. ")
+        }
+        append("Keep reasons and spoken replies concise and plain-English.")
+    }
+
+    private fun buildUserPrompt(
+        userCommand: String,
+        snapshot: ScreenSnapshot,
+        mode: ExecutionMode,
+        history: List<String>,
+    ): String = buildString {
+        append("Mode: ").append(mode.name).append('\n')
+        append("User command: ").append(userCommand).append('\n')
+        if (history.isNotEmpty()) {
+            append("Recent steps:\n")
+            history.takeLast(5).forEach { step ->
+                append("- ").append(step).append('\n')
+            }
+        }
+        append("Current screen:\n")
+        append(snapshot.toCompactTreePrompt())
+    }
+
+    private fun buildToolDefinitions() = buildJsonArray {
+        addTool(
+            name = "tap",
+            description = "Tap an element by exact node_id from the UI tree or normalized 0-999 coordinates.",
+            properties = mapOf(
+                "node_id" to ("integer" to "Exact [id] from UI tree when available"),
+                "x" to ("integer" to "Normalized horizontal coordinate 0-999"),
+                "y" to ("integer" to "Normalized vertical coordinate 0-999"),
+                "label" to ("string" to "Human-readable target label"),
+                "reason" to ("string" to "Brief plain-English reason"),
+            ),
+        )
+        addTool(
+            name = "scroll",
+            description = "Scroll the screen in a direction.",
+            properties = mapOf(
+                "direction" to ("string" to "UP, DOWN, LEFT, or RIGHT"),
+                "amount_fraction" to ("number" to "Scroll distance fraction from 0.2 to 0.8"),
+                "reason" to ("string" to "Brief plain-English reason"),
+            ),
+            required = listOf("direction"),
+        )
+        addTool(
+            name = "type_text",
+            description = "Enter text into the focused or targeted input field.",
+            properties = mapOf(
+                "text" to ("string" to "Exact text to type"),
+                "submit" to ("boolean" to "Whether to submit after typing"),
+                "target_node_id" to ("integer" to "Optional [id] of input node"),
+                "reason" to ("string" to "Brief plain-English reason"),
+            ),
+            required = listOf("text"),
+        )
+        addTool(
+            name = "open_app",
+            description = "Launch an Android app or deep link intent.",
+            properties = mapOf(
+                "app_name" to ("string" to "App display name"),
+                "deep_link_uri" to ("string" to "Optional Android intent action or URI"),
+                "reason" to ("string" to "Brief plain-English reason"),
+            ),
+            required = listOf("app_name"),
+        )
+        addTool(
+            name = "go_back",
+            description = "Navigate back to the previous screen.",
+            properties = mapOf("reason" to ("string" to "Brief plain-English reason")),
+        )
+        addTool(
+            name = "go_home",
+            description = "Return to the Android Home screen.",
+            properties = mapOf("reason" to ("string" to "Brief plain-English reason")),
+        )
+        addTool(
+            name = "guide_highlight",
+            description = "Highlight a UI target for the user without clicking it.",
+            properties = mapOf(
+                "node_id" to ("integer" to "Exact [id] from UI tree when available"),
+                "left" to ("integer" to "Normalized left edge 0-999"),
+                "top" to ("integer" to "Normalized top edge 0-999"),
+                "right" to ("integer" to "Normalized right edge 0-999"),
+                "bottom" to ("integer" to "Normalized bottom edge 0-999"),
+                "label" to ("string" to "Short callout label"),
+                "spoken_hint" to ("string" to "Spoken guidance hint"),
+            ),
+            required = listOf("label", "spoken_hint"),
+        )
+        addTool(
+            name = "speak_only",
+            description = "Reply verbally to the user without touching the screen.",
+            properties = mapOf(
+                "message" to ("string" to "Plain-English spoken response"),
+            ),
+            required = listOf("message"),
+        )
+    }
+
+    private fun kotlinx.serialization.json.JsonArrayBuilder.addTool(
+        name: String,
+        description: String,
+        properties: Map<String, Pair<String, String>>,
+        required: List<String> = emptyList(),
+    ) {
+        addJsonObject {
+            put("type", "function")
+            putJsonObject("function") {
+                put("name", name)
+                put("description", description)
+                putJsonObject("parameters") {
+                    put("type", "object")
+                    putJsonObject("properties") {
+                        properties.forEach { (propName, spec) ->
+                            putJsonObject(propName) {
+                                put("type", spec.first)
+                                put("description", spec.second)
+                            }
+                        }
+                    }
+                    if (required.isNotEmpty()) {
+                        putJsonArray("required") {
+                            required.forEach { add(it) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun parseCompletionResponse(
+        bodyText: String,
+        snapshot: ScreenSnapshot,
+        fallbackModelId: String,
+        transportMs: Long,
+        inferenceMs: Long,
+    ): CloudPlanResult {
+        val root = json.parseToJsonElement(bodyText).jsonObject
+        val modelId = root["model"]?.jsonPrimitive?.contentOrNull?.ifBlank { fallbackModelId } ?: fallbackModelId
+        val estimatedCostUsd = estimateCostUsd(root["usage"]?.jsonObject)
+
+        val message = root["choices"]
+            ?.jsonArray
+            ?.firstOrNull()
+            ?.jsonObject
+            ?.get("message")
+            ?.jsonObject
+            ?: return CloudPlanResult(
+                action = UiAction.SpeakOnly("No response received from cloud planner."),
+                spokenReply = "No response received from cloud planner.",
+                modelId = modelId,
+                transportMs = transportMs,
+                inferenceMs = inferenceMs,
+                estimatedCostUsd = estimatedCostUsd,
+                rawError = "Empty choices array",
+            )
+
+        val contentText = message["content"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+
+        // 1. Primary path: OpenAI tool_calls[0].
+        val toolCall = message["tool_calls"]?.jsonArray?.firstOrNull()?.jsonObject
+        if (toolCall != null) {
+            val fn = toolCall["function"]?.jsonObject
+            val fnName = fn?.get("name")?.jsonPrimitive?.contentOrNull.orEmpty()
+            val argsObj = parseArgumentsObject(fn?.get("arguments"))
+            if (fnName.isNotBlank()) {
+                val action = buildActionFromTool(fnName, argsObj, snapshot)
+                val reply = contentText.ifBlank { action.intentReason }
+                return CloudPlanResult(
+                    action = action,
+                    spokenReply = reply,
+                    modelId = modelId,
+                    transportMs = transportMs,
+                    inferenceMs = inferenceMs,
+                    estimatedCostUsd = estimatedCostUsd,
+                )
+            }
+        }
+
+        // 2. Fallback path: JSON payload embedded inside message.content.
+        val fallbackObj = extractEmbeddedJsonObject(contentText)
+        if (fallbackObj != null) {
+            val toolName = fallbackObj["tool"]?.jsonPrimitive?.contentOrNull
+                ?: fallbackObj["action"]?.jsonPrimitive?.contentOrNull
+                ?: fallbackObj["name"]?.jsonPrimitive?.contentOrNull
+            if (!toolName.isNullOrBlank()) {
+                val argsObj = fallbackObj["arguments"]?.let { parseArgumentsObject(it) } ?: fallbackObj
+                val action = buildActionFromTool(toolName, argsObj, snapshot)
+                val reply = fallbackObj["spoken_reply"]?.jsonPrimitive?.contentOrNull
+                    ?.ifBlank { action.intentReason }
+                    ?: action.intentReason
+                return CloudPlanResult(
+                    action = action,
+                    spokenReply = reply,
+                    modelId = modelId,
+                    transportMs = transportMs,
+                    inferenceMs = inferenceMs,
+                    estimatedCostUsd = estimatedCostUsd,
+                )
+            }
+        }
+
+        // 3. Plain text reply fallback.
+        val spoken = contentText.ifBlank { "I couldn't determine an action for that screen." }
+        return CloudPlanResult(
+            action = UiAction.SpeakOnly(spoken),
+            spokenReply = spoken,
+            modelId = modelId,
+            transportMs = transportMs,
+            inferenceMs = inferenceMs,
+            estimatedCostUsd = estimatedCostUsd,
+        )
+    }
+
+    private fun parseArgumentsObject(element: JsonElement?): JsonObject {
+        if (element == null) return JsonObject(emptyMap())
+        if (element is JsonObject) return element
+        val raw = (element as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        if (raw.isEmpty()) return JsonObject(emptyMap())
+        return runCatching { json.parseToJsonElement(raw).jsonObject }.getOrDefault(JsonObject(emptyMap()))
+    }
+
+    private fun extractEmbeddedJsonObject(content: String): JsonObject? {
+        if (content.isBlank()) return null
+        val trimmed = content.trim()
+        val candidate = when {
+            trimmed.startsWith("{") && trimmed.endsWith("}") -> trimmed
+            trimmed.contains("```") -> {
+                val start = trimmed.indexOf('{')
+                val end = trimmed.lastIndexOf('}')
+                if (start in 0 until end) trimmed.substring(start, end + 1) else return null
+            }
+            else -> return null
+        }
+        return runCatching { json.parseToJsonElement(candidate).jsonObject }.getOrNull()
+    }
+
+    private fun buildActionFromTool(
+        rawName: String,
+        args: JsonObject,
+        snapshot: ScreenSnapshot,
+    ): UiAction {
+        val name = rawName.trim().lowercase(Locale.ROOT)
+        val reason = args["reason"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+
+        return when (name) {
+            "tap" -> {
+                val nodeId = args["node_id"]?.jsonPrimitive?.intOrNull
+                val matchedNode = nodeId?.let { id -> snapshot.nodes.firstOrNull { it.id == id } }
+                val argLabel = args["label"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                if (matchedNode != null) {
+                    val resolvedLabel = argLabel.ifBlank { matchedNode.displayLabel }
+                    UiAction.Tap(
+                        x = matchedNode.bounds.centerX,
+                        y = matchedNode.bounds.centerY,
+                        nodeId = matchedNode.id,
+                        label = resolvedLabel,
+                        intentReason = reason.ifBlank { "Tap $resolvedLabel" },
+                    )
+                } else {
+                    val normX = args["x"]?.jsonPrimitive?.intOrNull ?: 500
+                    val normY = args["y"]?.jsonPrimitive?.intOrNull ?: 500
+                    val px = denormalizeCoord(normX, snapshot.screenWidth)
+                    val py = denormalizeCoord(normY, snapshot.screenHeight)
+                    UiAction.Tap(
+                        x = px,
+                        y = py,
+                        nodeId = nodeId,
+                        label = argLabel,
+                        intentReason = reason.ifBlank { if (argLabel.isNotBlank()) "Tap $argLabel" else "Tap target" },
+                    )
+                }
+            }
+
+            "scroll" -> {
+                val dirStr = args["direction"]?.jsonPrimitive?.contentOrNull?.trim()?.uppercase(Locale.ROOT)
+                val direction = runCatching { ScrollDirection.valueOf(dirStr ?: "DOWN") }
+                    .getOrDefault(ScrollDirection.DOWN)
+                val fraction = (args["amount_fraction"]?.jsonPrimitive?.floatOrNull ?: 0.55f)
+                    .coerceIn(0.15f, 0.90f)
+                UiAction.Scroll(
+                    direction = direction,
+                    amountFraction = fraction,
+                    intentReason = reason.ifBlank { "Scroll ${direction.name.lowercase(Locale.ROOT)}" },
+                )
+            }
+
+            "type_text" -> {
+                val text = args["text"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val submit = args["submit"]?.jsonPrimitive?.booleanOrNull ?: false
+                val targetNodeId = args["target_node_id"]?.jsonPrimitive?.intOrNull
+                UiAction.TypeText(
+                    text = text,
+                    submit = submit,
+                    targetNodeId = targetNodeId,
+                    intentReason = reason.ifBlank { "Enter text" },
+                )
+            }
+
+            "open_app" -> {
+                val appName = args["app_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifBlank { "App" }
+                val deepLink = args["deep_link_uri"]?.jsonPrimitive?.contentOrNull?.trim()?.ifBlank { null }
+                UiAction.OpenApp(
+                    appName = appName,
+                    deepLinkUri = deepLink,
+                    intentReason = reason.ifBlank { "Open $appName" },
+                )
+            }
+
+            "go_back" -> UiAction.GoBack(intentReason = reason.ifBlank { "Navigate back" })
+
+            "go_home" -> UiAction.GoHome(intentReason = reason.ifBlank { "Go to Home screen" })
+
+            "guide_highlight" -> {
+                val nodeId = args["node_id"]?.jsonPrimitive?.intOrNull
+                val matchedNode = nodeId?.let { id -> snapshot.nodes.firstOrNull { it.id == id } }
+                val bounds = matchedNode?.bounds ?: UiRect(
+                    left = denormalizeCoord(args["left"]?.jsonPrimitive?.intOrNull ?: 250, snapshot.screenWidth),
+                    top = denormalizeCoord(args["top"]?.jsonPrimitive?.intOrNull ?: 350, snapshot.screenHeight),
+                    right = denormalizeCoord(args["right"]?.jsonPrimitive?.intOrNull ?: 750, snapshot.screenWidth),
+                    bottom = denormalizeCoord(args["bottom"]?.jsonPrimitive?.intOrNull ?: 500, snapshot.screenHeight),
+                )
+                val label = args["label"]?.jsonPrimitive?.contentOrNull?.trim()
+                    ?.ifBlank { matchedNode?.displayLabel?.let { "Tap $it" } ?: "Tap here" }
+                    ?: "Tap here"
+                val spokenHint = args["spoken_hint"]?.jsonPrimitive?.contentOrNull?.trim()
+                    ?.ifBlank { label }
+                    ?: label
+                UiAction.GuideHighlight(
+                    bounds = bounds,
+                    label = label,
+                    spokenHint = spokenHint,
+                    intentReason = reason.ifBlank { "Highlight target for user" },
+                )
+            }
+
+            "speak_only" -> {
+                val msg = args["message"]?.jsonPrimitive?.contentOrNull?.trim()
+                    ?.ifBlank { "Done." }
+                    ?: "Done."
+                UiAction.SpeakOnly(message = msg)
+            }
+
+            else -> UiAction.SpeakOnly(
+                message = reason.ifBlank { "Unsupported action requested: $name" },
+            )
+        }
+    }
+
+    private fun denormalizeCoord(normalized: Int, dimension: Int): Int {
+        if (dimension <= 0) return 0
+        val clamped = normalized.coerceIn(0, 999)
+        return ((clamped / 1000.0) * dimension).roundToInt().coerceIn(0, dimension - 1)
+    }
+
+    private fun estimateCostUsd(usage: JsonObject?): Double {
+        if (usage == null) return DEFAULT_ESTIMATED_CALL_COST_USD
+        val promptTokens = usage["prompt_tokens"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+        val completionTokens = usage["completion_tokens"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+        if (promptTokens <= 0.0 && completionTokens <= 0.0) return DEFAULT_ESTIMATED_CALL_COST_USD
+        return (promptTokens / 1_000_000.0) * INPUT_USD_PER_MILLION +
+            (completionTokens / 1_000_000.0) * OUTPUT_USD_PER_MILLION
+    }
+
+    private class CallTimingTracker : EventListener() {
+        @Volatile private var requestSentNs: Long = 0L
+        @Volatile private var responseHeadersStartNs: Long = 0L
+
+        override fun requestBodyEnd(call: Call, byteCount: Long) {
+            requestSentNs = System.nanoTime()
+        }
+
+        override fun responseHeadersStart(call: Call) {
+            responseHeadersStartNs = System.nanoTime()
+        }
+
+        fun computeSplit(totalMs: Long): Pair<Long, Long> {
+            if (requestSentNs > 0L && responseHeadersStartNs >= requestSentNs) {
+                val inferenceMs = ((responseHeadersStartNs - requestSentNs) / 1_000_000L)
+                    .coerceIn(0L, totalMs)
+                val transportMs = (totalMs - inferenceMs).coerceAtLeast(0L)
+                return transportMs to inferenceMs
+            }
+            return totalMs to 0L
+        }
+    }
+
+    companion object {
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private const val INPUT_USD_PER_MILLION = 0.50
+        private const val OUTPUT_USD_PER_MILLION = 1.50
+        private const val DEFAULT_ESTIMATED_CALL_COST_USD = 0.0008
+
+        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
+}
