@@ -1,9 +1,548 @@
 package com.skydive.mobile.system
 
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.Image
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
+import android.os.SystemClock
+import android.util.DisplayMetrics
+import android.view.WindowManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 
+data class CapturedFrame(
+    val jpegBytes: ByteArray,
+    val width: Int,
+    val height: Int,
+    val meanLuma: Double,
+    val frameHash: Long,
+    val timestampMs: Long,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is CapturedFrame) return false
+        return width == other.width &&
+            height == other.height &&
+            meanLuma == other.meanLuma &&
+            frameHash == other.frameHash &&
+            timestampMs == other.timestampMs &&
+            jpegBytes.contentEquals(other.jpegBytes)
+    }
+
+    override fun hashCode(): Int {
+        var result = jpegBytes.contentHashCode()
+        result = 31 * result + width
+        result = 31 * result + height
+        result = 31 * result + meanLuma.hashCode()
+        result = 31 * result + frameHash.hashCode()
+        result = 31 * result + timestampMs.hashCode()
+        return result
+    }
+}
+
+/**
+ * Android 14-16 compliant MediaProjection foreground service with change-gated JPEG encoding
+ * and FLAG_SECURE black-frame detection.
+ */
 class ScreenCaptureService : Service() {
+
+    private val stopping = AtomicBoolean(false)
+
+    private var captureThread: HandlerThread? = null
+    private var captureHandler: Handler? = null
+    private var mediaProjection: MediaProjection? = null
+    private var projectionCallback: MediaProjection.Callback? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+
+    private var reusableBitmap: Bitmap? = null
+    private var rowBuffer: ByteArray? = null
+    private var lastEncodedHash: Long = 0L
+    private var lastEncodedAtMs: Long = 0L
+
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent == null || intent.action == ACTION_STOP) {
+            stopCaptureAndSelf()
+            return START_NOT_STICKY
+        }
+
+        // Android 14+ requirement: enter foreground with mediaProjection type BEFORE getMediaProjection().
+        promoteToForeground()
+
+        val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Int.MIN_VALUE)
+        val resultData = IntentCompat.getParcelableExtra(intent, EXTRA_RESULT_DATA, Intent::class.java)
+        if (resultCode == Int.MIN_VALUE || resultData == null) {
+            stopCaptureAndSelf()
+            return START_NOT_STICKY
+        }
+
+        startProjectionPipeline(resultCode, resultData)
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        cleanupResources()
+        super.onDestroy()
+    }
+
+    private fun promoteToForeground() {
+        ensureNotificationChannel()
+        val notification = buildCaptureNotification()
+        val fgsType = resolveForegroundServiceTypes()
+
+        try {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+        } catch (_: SecurityException) {
+            // If Android 14+ rejects microphone FGS type from background state, fall back to mediaProjection only.
+            val projectionOnlyType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            } else {
+                0
+            }
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, projectionOnlyType)
+        }
+    }
+
+    private fun resolveForegroundServiceTypes(): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return 0
+        var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val hasMicPermission = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasMicPermission) {
+                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+        }
+        return type
+    }
+
+    private fun ensureNotificationChannel() {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val existing = manager.getNotificationChannel(CHANNEL_ID)
+        if (existing != null) return
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "Skydive Screen Capture",
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            description = "Active while Skydive observes the screen for assistant tasks."
+            setShowBadge(false)
+        }
+        manager.createNotificationChannel(channel)
+    }
+
+    private fun buildCaptureNotification(): Notification {
+        val stopIntent = Intent(this, ScreenCaptureService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPendingIntent = PendingIntent.getService(
+            this,
+            STOP_REQUEST_CODE,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setContentTitle("Skydive screen vision active")
+            .setContentText("Tap Stop to end screen capture immediately.")
+            .setOngoing(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .addAction(
+                android.R.drawable.ic_media_pause,
+                "Stop",
+                stopPendingIntent,
+            )
+            .build()
+    }
+
+    private fun startProjectionPipeline(resultCode: Int, resultData: Intent) {
+        cleanupResources()
+        stopping.set(false)
+
+        val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+        if (projectionManager == null) {
+            stopCaptureAndSelf()
+            return
+        }
+
+        val projection = runCatching {
+            projectionManager.getMediaProjection(resultCode, resultData)
+        }.getOrNull()
+
+        if (projection == null) {
+            stopCaptureAndSelf()
+            return
+        }
+
+        val thread = HandlerThread("SkydiveScreenCapture").apply { start() }
+        val handler = Handler(thread.looper)
+        captureThread = thread
+        captureHandler = handler
+        mediaProjection = projection
+
+        // Android 14+ requirement: register MediaProjection.Callback BEFORE createVirtualDisplay().
+        val callback = object : MediaProjection.Callback() {
+            override fun onStop() {
+                stopCaptureAndSelf()
+            }
+        }
+        projectionCallback = callback
+        projection.registerCallback(callback, handler)
+
+        val (targetW, targetH) = computeScaledDimensions()
+        val densityDpi = resources.displayMetrics.densityDpi
+
+        val reader = ImageReader.newInstance(targetW, targetH, PixelFormat.RGBA_8888, MAX_IMAGES)
+        reader.setOnImageAvailableListener({ availableReader ->
+            processAvailableImage(availableReader)
+        }, handler)
+        imageReader = reader
+
+        val display = runCatching {
+            projection.createVirtualDisplay(
+                VIRTUAL_DISPLAY_NAME,
+                targetW,
+                targetH,
+                densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                reader.surface,
+                null,
+                handler,
+            )
+        }.getOrNull()
+
+        if (display == null) {
+            stopCaptureAndSelf()
+            return
+        }
+
+        virtualDisplay = display
+        runningFlag.set(true)
+        onCaptureStateChanged?.invoke(true)
+    }
+
+    private fun computeScaledDimensions(): Pair<Int, Int> {
+        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        val rawW: Int
+        val rawH: Int
+        if (wm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = wm.maximumWindowMetrics.bounds
+            rawW = bounds.width().coerceAtLeast(16)
+            rawH = bounds.height().coerceAtLeast(16)
+        } else if (wm != null) {
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(metrics)
+            rawW = metrics.widthPixels.coerceAtLeast(16)
+            rawH = metrics.heightPixels.coerceAtLeast(16)
+        } else {
+            val dm = resources.displayMetrics
+            rawW = dm.widthPixels.coerceAtLeast(16)
+            rawH = dm.heightPixels.coerceAtLeast(16)
+        }
+
+        val scale = if (rawW > MAX_CAPTURE_WIDTH) {
+            MAX_CAPTURE_WIDTH.toDouble() / rawW.toDouble()
+        } else {
+            1.0
+        }
+        val scaledW = roundToMultipleOf16((rawW * scale).toInt())
+        val scaledH = roundToMultipleOf16((rawH * scale).toInt())
+        return scaledW to scaledH
+    }
+
+    private fun roundToMultipleOf16(value: Int): Int {
+        val rounded = (value / 16) * 16
+        return rounded.coerceAtLeast(16)
+    }
+
+    private fun processAvailableImage(reader: ImageReader) {
+        val image: Image = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return
+        try {
+            val width = image.width
+            val height = image.height
+            val plane = image.planes.firstOrNull() ?: return
+            val buffer = plane.buffer ?: return
+            val pixelStride = plane.pixelStride
+            val rowStride = plane.rowStride
+            if (width <= 0 || height <= 0 || pixelStride < 4) return
+
+            val (meanLuma, frameHash) = sampleGridStats(buffer, width, height, pixelStride, rowStride)
+            val nowMs = SystemClock.elapsedRealtime()
+
+            // FLAG_SECURE surfaces render blacked-out frames in MediaProjection.
+            if (meanLuma < SECURE_LUMA_THRESHOLD) {
+                latestCapturedFrame = CapturedFrame(
+                    jpegBytes = ByteArray(0),
+                    width = width,
+                    height = height,
+                    meanLuma = meanLuma,
+                    frameHash = frameHash,
+                    timestampMs = System.currentTimeMillis(),
+                )
+                onSecureFrameDetected?.invoke(meanLuma)
+                return
+            }
+
+            val previous = latestCapturedFrame
+            val needsEncode = previous == null ||
+                previous.jpegBytes.isEmpty() ||
+                frameHash != lastEncodedHash ||
+                (nowMs - lastEncodedAtMs) >= CHANGE_GATE_INTERVAL_MS
+
+            if (!needsEncode) return
+
+            val jpegBytes = encodeRgbaToJpeg(buffer, width, height, pixelStride, rowStride)
+            lastEncodedHash = frameHash
+            lastEncodedAtMs = nowMs
+            latestCapturedFrame = CapturedFrame(
+                jpegBytes = jpegBytes,
+                width = width,
+                height = height,
+                meanLuma = meanLuma,
+                frameHash = frameHash,
+                timestampMs = System.currentTimeMillis(),
+            )
+        } finally {
+            image.close()
+        }
+    }
+
+    private fun sampleGridStats(
+        buffer: ByteBuffer,
+        width: Int,
+        height: Int,
+        pixelStride: Int,
+        rowStride: Int,
+    ): Pair<Double, Long> {
+        val limit = buffer.limit()
+        var lumaSum = 0L
+        var sampleCount = 0
+        var hash = FNV_OFFSET_BASIS
+
+        for (gy in 0 until SAMPLE_GRID_SIZE) {
+            val y = ((gy * height) / SAMPLE_GRID_SIZE).coerceIn(0, height - 1)
+            val rowOffset = y * rowStride
+            for (gx in 0 until SAMPLE_GRID_SIZE) {
+                val x = ((gx * width) / SAMPLE_GRID_SIZE).coerceIn(0, width - 1)
+                val idx = rowOffset + x * pixelStride
+                if (idx + 2 >= limit) continue
+
+                val r = buffer.get(idx).toInt() and 0xFF
+                val g = buffer.get(idx + 1).toInt() and 0xFF
+                val b = buffer.get(idx + 2).toInt() and 0xFF
+
+                val luma = (77 * r + 150 * g + 29 * b) ushr 8
+                lumaSum += luma
+                sampleCount++
+
+                val quantized = ((r ushr 3) shl 10) or ((g ushr 3) shl 5) or (b ushr 3)
+                hash = (hash xor quantized.toLong()) * FNV_PRIME
+            }
+        }
+
+        val meanLuma = if (sampleCount > 0) lumaSum.toDouble() / sampleCount.toDouble() else 0.0
+        return meanLuma to hash
+    }
+
+    private fun encodeRgbaToJpeg(
+        buffer: ByteBuffer,
+        width: Int,
+        height: Int,
+        pixelStride: Int,
+        rowStride: Int,
+    ): ByteArray {
+        val bitmap = obtainBitmap(width, height)
+        val rgbaRowBytes = width * 4
+        buffer.rewind()
+
+        if (pixelStride == 4 && rowStride == rgbaRowBytes) {
+            bitmap.copyPixelsFromBuffer(buffer)
+        } else {
+            val packedSize = rgbaRowBytes * height
+            val packed = obtainRowBuffer(packedSize)
+            val limit = buffer.limit()
+            if (pixelStride == 4) {
+                for (row in 0 until height) {
+                    val srcOffset = row * rowStride
+                    val copyLen = rgbaRowBytes.coerceAtMost((limit - srcOffset).coerceAtLeast(0))
+                    if (copyLen <= 0) break
+                    buffer.position(srcOffset)
+                    buffer.get(packed, row * rgbaRowBytes, copyLen)
+                }
+            } else {
+                var dst = 0
+                for (row in 0 until height) {
+                    val rowOffset = row * rowStride
+                    for (col in 0 until width) {
+                        val src = rowOffset + col * pixelStride
+                        if (src + 3 >= limit) break
+                        packed[dst++] = buffer.get(src)
+                        packed[dst++] = buffer.get(src + 1)
+                        packed[dst++] = buffer.get(src + 2)
+                        packed[dst++] = buffer.get(src + 3)
+                    }
+                }
+            }
+            bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(packed, 0, packedSize))
+        }
+
+        val out = ByteArrayOutputStream(24 * 1024)
+        bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
+        return out.toByteArray()
+    }
+
+    private fun obtainBitmap(width: Int, height: Int): Bitmap {
+        val existing = reusableBitmap
+        if (existing != null && !existing.isRecycled && existing.width == width && existing.height == height) {
+            return existing
+        }
+        existing?.recycle()
+        return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
+            reusableBitmap = it
+        }
+    }
+
+    private fun obtainRowBuffer(size: Int): ByteArray {
+        val existing = rowBuffer
+        if (existing != null && existing.size >= size) {
+            return existing
+        }
+        return ByteArray(size).also { rowBuffer = it }
+    }
+
+    private fun stopCaptureAndSelf() {
+        if (!stopping.compareAndSet(false, true)) return
+        cleanupResources()
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun cleanupResources() {
+        val wasRunning = runningFlag.getAndSet(false)
+
+        runCatching { virtualDisplay?.release() }
+        virtualDisplay = null
+
+        runCatching {
+            imageReader?.setOnImageAvailableListener(null, null)
+            imageReader?.close()
+        }
+        imageReader = null
+
+        val callback = projectionCallback
+        val projection = mediaProjection
+        projectionCallback = null
+        mediaProjection = null
+        if (projection != null) {
+            if (callback != null) {
+                runCatching { projection.unregisterCallback(callback) }
+            }
+            runCatching { projection.stop() }
+        }
+
+        runCatching { captureThread?.quitSafely() }
+        captureThread = null
+        captureHandler = null
+
+        reusableBitmap?.let { bmp ->
+            if (!bmp.isRecycled) bmp.recycle()
+        }
+        reusableBitmap = null
+        rowBuffer = null
+        lastEncodedHash = 0L
+        lastEncodedAtMs = 0L
+        latestCapturedFrame = null
+
+        if (wasRunning) {
+            onCaptureStateChanged?.invoke(false)
+        }
+    }
+
+    companion object {
+        private const val CHANNEL_ID = "skydive_capture"
+        private const val NOTIFICATION_ID = 4201
+        private const val STOP_REQUEST_CODE = 4202
+        private const val VIRTUAL_DISPLAY_NAME = "SkydiveScreenCapture"
+        private const val ACTION_START = "com.skydive.mobile.action.START_CAPTURE"
+        private const val ACTION_STOP = "com.skydive.mobile.action.STOP_CAPTURE"
+        private const val EXTRA_RESULT_CODE = "extra_result_code"
+        private const val EXTRA_RESULT_DATA = "extra_result_data"
+
+        private const val MAX_CAPTURE_WIDTH = 720
+        private const val MAX_IMAGES = 2
+        private const val SAMPLE_GRID_SIZE = 32
+        private const val SECURE_LUMA_THRESHOLD = 2.0
+        private const val CHANGE_GATE_INTERVAL_MS = 1_200L
+        private const val JPEG_QUALITY = 72
+        private const val FNV_OFFSET_BASIS = -3750763034362895579L
+        private const val FNV_PRIME = 1099511628211L
+
+        private val runningFlag = AtomicBoolean(false)
+
+        @Volatile
+        private var latestCapturedFrame: CapturedFrame? = null
+
+        @Volatile
+        var onCaptureStateChanged: ((Boolean) -> Unit)? = null
+
+        @Volatile
+        var onSecureFrameDetected: ((Double) -> Unit)? = null
+
+        val isRunning: Boolean
+            get() = runningFlag.get()
+
+        fun latestFrame(): CapturedFrame? = latestCapturedFrame
+
+        fun start(context: Context, resultCode: Int, data: Intent) {
+            val intent = Intent(context.applicationContext, ScreenCaptureService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_RESULT_CODE, resultCode)
+                putExtra(EXTRA_RESULT_DATA, data)
+            }
+            ContextCompat.startForegroundService(context.applicationContext, intent)
+        }
+
+        fun stop(context: Context) {
+            val appCtx = context.applicationContext
+            val intent = Intent(appCtx, ScreenCaptureService::class.java).apply {
+                action = ACTION_STOP
+            }
+            if (isRunning) {
+                runCatching { appCtx.startService(intent) }
+                    .onFailure { appCtx.stopService(Intent(appCtx, ScreenCaptureService::class.java)) }
+            } else {
+                runCatching { appCtx.stopService(Intent(appCtx, ScreenCaptureService::class.java)) }
+            }
+        }
+    }
 }
