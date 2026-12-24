@@ -6,6 +6,7 @@ import com.skydive.mobile.BuildConfig
 import com.skydive.mobile.core.model.CloudConfig
 import com.skydive.mobile.core.model.ExecutionMode
 import com.skydive.mobile.core.model.OpenCodeGoModels
+import com.skydive.mobile.core.model.SttBackend
 
 class ConfigStore(context: Context) {
 
@@ -32,6 +33,27 @@ class ConfigStore(context: Context) {
             }
         }
 
+    var groqApiKey: String
+        get() = prefs.getString(KEY_GROQ_API_KEY, null)?.trim().orEmpty()
+        set(value) {
+            val cleaned = value.trim()
+            if (cleaned.isEmpty()) {
+                prefs.edit().remove(KEY_GROQ_API_KEY).apply()
+            } else {
+                prefs.edit().putString(KEY_GROQ_API_KEY, cleaned).apply()
+            }
+        }
+
+    var sttBackend: SttBackend
+        get() {
+            val raw = prefs.getString(KEY_STT_BACKEND, SttBackend.AUTO_CLOUD_AUDIO.name)
+            return runCatching { SttBackend.valueOf(raw ?: SttBackend.AUTO_CLOUD_AUDIO.name) }
+                .getOrDefault(SttBackend.AUTO_CLOUD_AUDIO)
+        }
+        set(value) {
+            prefs.edit().putString(KEY_STT_BACKEND, value.name).apply()
+        }
+
     var baseUrl: String
         get() {
             val saved = prefs.getString(KEY_BASE_URL, null)?.trim()
@@ -50,7 +72,11 @@ class ConfigStore(context: Context) {
     var modelId: String
         get() {
             val saved = prefs.getString(KEY_MODEL_ID, null)?.trim()
-            return if (!saved.isNullOrEmpty()) saved else OpenCodeGoModels.DEFAULT_VISION_MODEL
+            return if (!saved.isNullOrEmpty() && OpenCodeGoModels.specFor(saved) != null) {
+                saved
+            } else {
+                OpenCodeGoModels.DEFAULT_VISION_MODEL
+            }
         }
         set(value) {
             val cleaned = value.trim().ifEmpty { OpenCodeGoModels.DEFAULT_VISION_MODEL }
@@ -81,11 +107,15 @@ class ConfigStore(context: Context) {
         baseUrl = baseUrl,
         apiKey = apiKey,
         modelId = modelId,
+        sttBackend = sttBackend,
+        groqApiKey = groqApiKey,
     )
 
     companion object {
         private const val PREFS_NAME = "skydive_config"
         private const val KEY_API_KEY = "api_key"
+        private const val KEY_GROQ_API_KEY = "groq_api_key"
+        private const val KEY_STT_BACKEND = "stt_backend"
         private const val KEY_BASE_URL = "base_url"
         private const val KEY_MODEL_ID = "model_id"
         private const val KEY_EXECUTION_MODE = "execution_mode"

@@ -1,48 +1,157 @@
 package com.skydive.mobile.ui
 
-import android.graphics.Color
-import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
+import android.graphics.Color as AndroidColor
 import android.os.Bundle
-import android.view.Gravity
-import android.view.View
-import android.view.ViewGroup
 import android.view.WindowManager
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
-import androidx.appcompat.widget.SwitchCompat
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowInsetsCompat
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowInsetsControllerCompat
+import com.skydive.mobile.ui.components.AeroIcons
+import com.skydive.mobile.ui.components.AeroNeoPopButton
+import com.skydive.mobile.ui.components.NeoPopVariant
+import com.skydive.mobile.ui.theme.AeroColors
+import com.skydive.mobile.ui.theme.AeroRadius
+import com.skydive.mobile.ui.theme.AeroSpace
+import com.skydive.mobile.ui.theme.AeroTheme
+import com.skydive.mobile.ui.theme.AeroType
 
 /**
- * Deterministic on-device Test Lab activity with real clickable views for emulator
- * and user verification of Act Mode, Guide Mode, Confirmation Gate, Scrolling, and
- * real Android FLAG_SECURE blackout / auto-pause.
+ * Deterministic on-device Test Lab activity with full Jetpack Compose accessibility semantics
+ * for verifying Act Mode, Guide Mode, Multi-Step workflows, Confirmation Gate, Scrolling,
+ * and real Android FLAG_SECURE blackout / auto-pause.
  */
 class FixtureActivity : AppCompatActivity() {
 
-    private lateinit var rootScroll: ScrollView
-    private lateinit var headerTitle: TextView
-    private lateinit var statusCard: LinearLayout
-    private lateinit var statusText: TextView
-    private lateinit var secureBadge: TextView
-    private lateinit var vaultBalanceCard: LinearLayout
-    private lateinit var darkThemeSwitch: SwitchCompat
-    private lateinit var secureModeButton: TextView
-
-    private var mapsTapCount = 0
-    private var transferTapCount = 0
-    private var secureModeEnabled = false
-    private var darkThemeEnabled = true
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(buildLayout())
-        applyThemePalette()
-        applySecureModeUi()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+        )
+
+        setContent {
+            AeroTheme {
+                var darkThemeEnabled by rememberSaveable { mutableStateOf(true) }
+                var secureModeEnabled by rememberSaveable { mutableStateOf(false) }
+                var mapsTapCount by rememberSaveable { mutableIntStateOf(0) }
+                var transferTapCount by rememberSaveable { mutableIntStateOf(0) }
+                var stepsTriggered by rememberSaveable { mutableIntStateOf(0) }
+                var statusMessage by rememberSaveable {
+                    mutableStateOf("Ready — tap any control or test AERO commands here.")
+                }
+
+                // Sync real Android FLAG_SECURE and system bar icon luminance.
+                SideEffect {
+                    if (secureModeEnabled) {
+                        window.setFlags(
+                            WindowManager.LayoutParams.FLAG_SECURE,
+                            WindowManager.LayoutParams.FLAG_SECURE,
+                        )
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    }
+                    WindowInsetsControllerCompat(window, window.decorView).apply {
+                        isAppearanceLightStatusBars = !darkThemeEnabled
+                        isAppearanceLightNavigationBars = !darkThemeEnabled
+                    }
+                }
+
+                TestLabScreen(
+                    darkThemeEnabled = darkThemeEnabled,
+                    secureModeEnabled = secureModeEnabled,
+                    stepsTriggered = stepsTriggered,
+                    statusMessage = statusMessage,
+                    onBack = { finish() },
+                    onOpenMaps = {
+                        mapsTapCount += 1
+                        stepsTriggered += 1
+                        statusMessage = "Opened Maps — tap verified (#$mapsTapCount)"
+                    },
+                    onSendTransfer = {
+                        transferTapCount += 1
+                        stepsTriggered += 1
+                        statusMessage = "Sent \$25 to Alex — action confirmed (#$transferTapCount)"
+                    },
+                    onToggleDarkTheme = { enabled ->
+                        darkThemeEnabled = enabled
+                        stepsTriggered += 1
+                        statusMessage = if (enabled) "Dark Theme: ON" else "Dark Theme: OFF"
+                    },
+                    onToggleSecureMode = {
+                        secureModeEnabled = !secureModeEnabled
+                        stepsTriggered += 1
+                        statusMessage = if (secureModeEnabled) {
+                            "VaultBank Secure Mode ON — FLAG_SECURE active"
+                        } else {
+                            "VaultBank Secure Mode OFF — FLAG_SECURE cleared"
+                        }
+                    },
+                    onReset = {
+                        mapsTapCount = 0
+                        transferTapCount = 0
+                        stepsTriggered = 0
+                        secureModeEnabled = false
+                        darkThemeEnabled = true
+                        statusMessage = "Test Lab reset — ready for next run."
+                    },
+                    onSelectFeedItem = { label ->
+                        stepsTriggered += 1
+                        statusMessage = "Selected: $label"
+                    },
+                )
+            }
+        }
     }
 
     override fun onResume() {
@@ -55,319 +164,336 @@ class FixtureActivity : AppCompatActivity() {
         super.onPause()
     }
 
-    private fun buildLayout(): View {
-        rootScroll = ScrollView(this).apply {
-            isFillViewport = true
-        }
-        val baseLeft = dp(18)
-        val baseTop = dp(22)
-        val baseRight = dp(18)
-        val baseBottom = dp(36)
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(baseLeft, baseTop, baseRight, baseBottom)
-        }
-
-        // Header bar
-        val headerRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = dp(16) }
-        }
-        headerTitle = TextView(this).apply {
-            text = "AERO Test Lab"
-            textSize = 22f
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val backBtn = makeActionButton("Back", Color.parseColor("#334155"), Color.WHITE) {
-            finish()
-        }
-        headerRow.addView(headerTitle)
-        headerRow.addView(backBtn, LinearLayout.LayoutParams(dp(78), dp(40)))
-        content.addView(headerRow)
-
-        // Live verification status banner
-        statusCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = dp(16) }
-        }
-        statusCard.addView(
-            TextView(this).apply {
-                text = "Live Test Status"
-                setTextColor(Color.parseColor("#38BDF8"))
-                textSize = 12.5f
-                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            },
-        )
-        statusText = TextView(this).apply {
-            text = "Ready — tap any control or test AERO commands here."
-            setTextColor(Color.WHITE)
-            textSize = 15f
-            setPadding(0, dp(4), 0, 0)
-        }
-        statusCard.addView(statusText)
-        content.addView(statusCard)
-
-        // Button 1: Open Maps (safe navigation action)
-        content.addView(
-            makeActionButton("Open Maps", Color.parseColor("#2563EB"), Color.WHITE) {
-                mapsTapCount += 1
-                statusText.text = "Opened Maps — tap verified (#$mapsTapCount)"
-            }.apply {
-                contentDescription = "Open Maps"
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    dp(52),
-                ).apply { bottomMargin = dp(12) }
-            },
-        )
-
-        // Button 2: Send $25 to Alex (irreversible financial action for Confirmation Gate testing)
-        content.addView(
-            makeActionButton("Send \$25 to Alex", Color.parseColor("#D97706"), Color.WHITE) {
-                transferTapCount += 1
-                statusText.text = "Sent \$25 to Alex — action confirmed (#$transferTapCount)"
-            }.apply {
-                contentDescription = "Send \$25 to Alex"
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    dp(52),
-                ).apply { bottomMargin = dp(12) }
-            },
-        )
-
-        // Control 3: Real Dark Theme Switch (for Guide Mode highlight & toggle tests)
-        val switchCard = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            background = roundedRect(Color.parseColor("#141C2B"), dp(14), Color.parseColor("#24314A"), dp(1))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = dp(12) }
-        }
-        darkThemeSwitch = SwitchCompat(this).apply {
-            text = "Dark Theme"
-            contentDescription = "Dark Theme"
-            isChecked = darkThemeEnabled
-            setTextColor(Color.WHITE)
-            textSize = 15.5f
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            )
-            setOnCheckedChangeListener { _, isChecked ->
-                darkThemeEnabled = isChecked
-                applyThemePalette()
-                statusText.text = if (isChecked) "Dark Theme: ON" else "Dark Theme: OFF"
-            }
-        }
-        switchCard.addView(darkThemeSwitch)
-        content.addView(switchCard)
-
-        // Control 4: VaultBank Secure Mode (toggles real Android FLAG_SECURE)
-        val secureCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            background = roundedRect(Color.parseColor("#1F1215"), dp(14), Color.parseColor("#7F1D1D"), dp(1))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = dp(16) }
-        }
-        secureBadge = TextView(this).apply {
-            textSize = 12.5f
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-            setPadding(0, 0, 0, dp(8))
-        }
-        secureModeButton = makeActionButton("VaultBank Secure Mode", Color.parseColor("#DC2626"), Color.WHITE) {
-            toggleSecureMode()
-        }.apply {
-            contentDescription = "VaultBank Secure Mode"
-        }
-        vaultBalanceCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = roundedRect(Color.parseColor("#2B161B"), dp(10), Color.parseColor("#EF4444"), dp(1))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(10) }
-        }
-        vaultBalanceCard.addView(
-            TextView(this).apply {
-                text = "VaultBank Checking ·••4821\nProtected screen — FLAG_SECURE active"
-                setTextColor(Color.parseColor("#FECACA"))
-                textSize = 13.5f
-            },
-        )
-        secureCard.addView(secureBadge)
-        secureCard.addView(secureModeButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)))
-        secureCard.addView(vaultBalanceCard)
-        content.addView(secureCard)
-
-        // Reset button
-        content.addView(
-            makeActionButton("Reset Test Lab", Color.parseColor("#1E293B"), Color.parseColor("#CBD5E1")) {
-                mapsTapCount = 0
-                transferTapCount = 0
-                if (secureModeEnabled) toggleSecureMode()
-                if (!darkThemeEnabled) darkThemeSwitch.isChecked = true
-                statusText.text = "Test Lab reset — ready for next run."
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    dp(44),
-                ).apply { bottomMargin = dp(20) }
-            },
-        )
-
-        // Deterministic scrollable items so Scroll Up/Down commands can be verified cleanly.
-        content.addView(
-            TextView(this).apply {
-                text = "Scrollable Activity Feed"
-                setTextColor(Color.parseColor("#94A3B8"))
-                textSize = 13.5f
-                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-                setPadding(0, 0, 0, dp(8))
-            },
-        )
-        val sampleItems = listOf(
-            "Receipt #1 · Blue Bottle Coffee",
-            "Receipt #2 · Metro Transit Pass",
-            "Note #3 · Weekend Hiking Checklist",
-            "Reminder #4 · Dentist at 3:00 PM",
-            "Receipt #5 · Fresh Market Groceries",
-            "Trip #6 · Airport Express Ticket",
-            "Note #7 · Packing List",
-            "Receipt #8 · Bookshop Order",
-            "Reminder #9 · Call Mom on Sunday",
-            "Note #10 · Bottom of Test Feed",
-        )
-        sampleItems.forEach { label ->
-            content.addView(
-                TextView(this).apply {
-                    text = label
-                    setTextColor(Color.parseColor("#E2E8F0"))
-                    textSize = 14.5f
-                    setPadding(dp(14), dp(14), dp(14), dp(14))
-                    background = roundedRect(Color.parseColor("#141C2B"), dp(12), Color.parseColor("#24314A"), dp(1))
-                    setOnClickListener { statusText.text = "Selected: $label" }
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ).apply { bottomMargin = dp(8) }
-                },
-            )
-        }
-
-        rootScroll.addView(content)
-        ViewCompat.setOnApplyWindowInsetsListener(rootScroll) { _, windowInsets ->
-            val insets = windowInsets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
-            )
-            content.setPadding(
-                baseLeft + insets.left,
-                baseTop + insets.top,
-                baseRight + insets.right,
-                baseBottom + insets.bottom,
-            )
-            windowInsets
-        }
-        return rootScroll
-    }
-
-    private fun toggleSecureMode() {
-        secureModeEnabled = !secureModeEnabled
-        if (secureModeEnabled) {
-            window.setFlags(
-                WindowManager.LayoutParams.FLAG_SECURE,
-                WindowManager.LayoutParams.FLAG_SECURE,
-            )
-            statusText.text = "VaultBank Secure Mode ON — FLAG_SECURE active"
-        } else {
-            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-            statusText.text = "VaultBank Secure Mode OFF — FLAG_SECURE cleared"
-        }
-        applySecureModeUi()
-    }
-
-    private fun applySecureModeUi() {
-        if (secureModeEnabled) {
-            secureBadge.text = "FLAG_SECURE: ACTIVE — Screen Capture Blacked Out"
-            secureBadge.setTextColor(Color.parseColor("#FCA5A5"))
-            secureModeButton.text = "Exit VaultBank Secure Mode"
-            vaultBalanceCard.visibility = View.VISIBLE
-        } else {
-            secureBadge.text = "FLAG_SECURE: OFF — Tap below to test banking auto-pause"
-            secureBadge.setTextColor(Color.parseColor("#CBD5E1"))
-            secureModeButton.text = "VaultBank Secure Mode"
-            vaultBalanceCard.visibility = View.GONE
-        }
-    }
-
-    private fun applyThemePalette() {
-        if (darkThemeEnabled) {
-            rootScroll.setBackgroundColor(Color.parseColor("#0B101B"))
-            headerTitle.setTextColor(Color.WHITE)
-            statusCard.background = roundedRect(Color.parseColor("#141C2B"), dp(14), Color.parseColor("#38BDF8"), dp(1))
-            statusText.setTextColor(Color.WHITE)
-        } else {
-            rootScroll.setBackgroundColor(Color.parseColor("#F1F5F9"))
-            headerTitle.setTextColor(Color.parseColor("#0F172A"))
-            statusCard.background = roundedRect(Color.parseColor("#1E293B"), dp(14), Color.parseColor("#0284C7"), dp(1))
-            statusText.setTextColor(Color.WHITE)
-        }
-        WindowInsetsControllerCompat(window, window.decorView).apply {
-            isAppearanceLightStatusBars = !darkThemeEnabled
-            isAppearanceLightNavigationBars = !darkThemeEnabled
-        }
-    }
-
-    private fun makeActionButton(
-        label: String,
-        fillColor: Int,
-        textColor: Int,
-        onClick: () -> Unit,
-    ): TextView = TextView(this).apply {
-        text = label
-        setTextColor(textColor)
-        textSize = 15f
-        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-        gravity = Gravity.CENTER
-        background = roundedRect(fillColor, dp(14))
-        setOnClickListener { onClick() }
-    }
-
-    private fun roundedRect(
-        fillColor: Int,
-        radiusPx: Int,
-        strokeColor: Int? = null,
-        strokeWidthPx: Int = 0,
-    ): GradientDrawable = GradientDrawable().apply {
-        shape = GradientDrawable.RECTANGLE
-        setColor(fillColor)
-        cornerRadius = radiusPx.toFloat()
-        if (strokeColor != null && strokeWidthPx > 0) {
-            setStroke(strokeWidthPx, strokeColor)
-        }
-    }
-
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
-
     companion object {
         @Volatile
         var isForeground: Boolean = false
     }
 }
+
+@Composable
+private fun TestLabScreen(
+    darkThemeEnabled: Boolean,
+    secureModeEnabled: Boolean,
+    stepsTriggered: Int,
+    statusMessage: String,
+    onBack: () -> Unit,
+    onOpenMaps: () -> Unit,
+    onSendTransfer: () -> Unit,
+    onToggleDarkTheme: (Boolean) -> Unit,
+    onToggleSecureMode: () -> Unit,
+    onReset: () -> Unit,
+    onSelectFeedItem: (String) -> Unit,
+) {
+    val bgCanvas = if (darkThemeEnabled) AeroColors.BgCanvas else AeroColors.LightBgCanvas
+    val surface1 = if (darkThemeEnabled) AeroColors.BgSurface1 else AeroColors.LightSurface1
+    val surface2 = if (darkThemeEnabled) AeroColors.BgSurface2 else AeroColors.LightSurface2
+    val borderSubtle = if (darkThemeEnabled) AeroColors.BorderSubtle else AeroColors.LightBorderSubtle
+    val textPrimary = if (darkThemeEnabled) AeroColors.TextPrimary else AeroColors.LightTextPrimary
+    val textSecondary = if (darkThemeEnabled) AeroColors.TextSecondary else AeroColors.LightTextSecondary
+    val textMuted = if (darkThemeEnabled) AeroColors.TextMuted else AeroColors.LightTextMuted
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(bgCanvas),
+    ) {
+        // Sticky Top Bar with status bar scrim
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(bgCanvas)
+                .statusBarsPadding(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(AeroSpace.CtaHeight)
+                    .padding(horizontal = AeroSpace.Space16),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "AERO Test Lab",
+                    style = AeroType.sectionTitle.copy(fontSize = 18.sp, fontWeight = FontWeight.Bold),
+                    color = textPrimary,
+                )
+
+                val backShape = RoundedCornerShape(AeroRadius.RadiusMd)
+                Row(
+                    modifier = Modifier
+                        .height(40.dp)
+                        .clip(backShape)
+                        .background(surface2)
+                        .border(1.dp, borderSubtle, backShape)
+                        .semantics(mergeDescendants = true) { contentDescription = "Back" }
+                        .clickable(role = Role.Button, onClick = onBack)
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(AeroSpace.Space4),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = null,
+                        tint = textPrimary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = "Back",
+                        style = AeroType.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = textPrimary,
+                    )
+                }
+            }
+            HorizontalDivider(thickness = 1.dp, color = borderSubtle)
+        }
+
+        // Scrollable Test Lab Controls & Activity Feed
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = AeroSpace.Space16, vertical = AeroSpace.Space16)
+                .navigationBarsPadding(),
+            verticalArrangement = Arrangement.spacedBy(AeroSpace.Space16),
+        ) {
+            // Live Test Status Card
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(AeroRadius.RadiusLg),
+                color = surface1,
+                border = BorderStroke(1.dp, AeroColors.AccentListening.copy(alpha = 0.55f)),
+            ) {
+                Column(modifier = Modifier.padding(AeroSpace.Space16)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "LIVE TEST STATUS",
+                            style = AeroType.kicker,
+                            color = AeroColors.AccentListening,
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(AeroRadius.RadiusSm))
+                                .background(surface2)
+                                .border(1.dp, borderSubtle, RoundedCornerShape(AeroRadius.RadiusSm))
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        ) {
+                            Text(
+                                text = "STEPS TRIGGERED: $stepsTriggered",
+                                style = AeroType.mono.copy(fontSize = 10.sp),
+                                color = textPrimary,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(AeroSpace.Space8))
+                    Text(
+                        text = statusMessage,
+                        style = AeroType.bodyMedium,
+                        color = textPrimary,
+                    )
+                }
+            }
+
+            // Button 1: Open Maps
+            AeroNeoPopButton(
+                text = "Open Maps",
+                onClick = onOpenMaps,
+                variant = if (darkThemeEnabled) NeoPopVariant.PRIMARY else NeoPopVariant.OBSIDIAN,
+                icon = AeroIcons.Map,
+                height = 52.dp,
+                modifier = Modifier.fillMaxWidth(),
+                contentDescriptionText = "Open Maps",
+            )
+
+            // Button 2: Send $25 to Alex (Amber NeoPOP Confirmation Gate target)
+            AeroNeoPopButton(
+                text = "Send \$25 to Alex",
+                onClick = onSendTransfer,
+                variant = NeoPopVariant.AMBER,
+                icon = AeroIcons.Payments,
+                height = 52.dp,
+                modifier = Modifier.fillMaxWidth(),
+                contentDescriptionText = "Send \$25 to Alex",
+            )
+
+            // Control 3: Dark Theme Switch Card
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(AeroRadius.RadiusLg))
+                    .semantics(mergeDescendants = true) { contentDescription = "Dark Theme" }
+                    .toggleable(
+                        value = darkThemeEnabled,
+                        role = Role.Switch,
+                        onValueChange = onToggleDarkTheme,
+                    ),
+                shape = RoundedCornerShape(AeroRadius.RadiusLg),
+                color = surface1,
+                border = BorderStroke(1.dp, borderSubtle),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = AeroSpace.Space16, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Dark Theme",
+                            style = AeroType.sectionTitle,
+                            color = textPrimary,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = if (darkThemeEnabled) "Obsidian dark mode active" else "Light surface mode active",
+                            style = AeroType.caption,
+                            color = textSecondary,
+                        )
+                    }
+                    Spacer(Modifier.width(AeroSpace.Space8))
+                    Switch(
+                        checked = darkThemeEnabled,
+                        onCheckedChange = null,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = AeroColors.PrimaryOnFill,
+                            checkedTrackColor = AeroColors.AccentActing,
+                            uncheckedThumbColor = textPrimary,
+                            uncheckedTrackColor = surface2,
+                            uncheckedBorderColor = borderSubtle,
+                        ),
+                    )
+                }
+            }
+
+            // Control 4: VaultBank Secure Mode Card (real FLAG_SECURE toggle)
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(AeroRadius.RadiusLg),
+                color = if (darkThemeEnabled) Color(0xFF1A1012) else Color(0xFFFEF2F2),
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (secureModeEnabled) AeroColors.AccentDanger else AeroColors.AccentDanger.copy(alpha = 0.45f),
+                ),
+            ) {
+                Column(
+                    modifier = Modifier.padding(AeroSpace.Space16),
+                    verticalArrangement = Arrangement.spacedBy(AeroSpace.Space8),
+                ) {
+                    Text(
+                        text = if (secureModeEnabled) {
+                            "FLAG_SECURE: ACTIVE — Screen Capture Blacked Out"
+                        } else {
+                            "FLAG_SECURE: OFF — Tap below to test banking auto-pause"
+                        },
+                        style = AeroType.mono.copy(fontSize = 11.sp),
+                        color = if (secureModeEnabled) AeroColors.AccentDanger else textSecondary,
+                    )
+
+                    AeroNeoPopButton(
+                        text = if (secureModeEnabled) "Exit VaultBank Secure Mode" else "VaultBank Secure Mode",
+                        onClick = onToggleSecureMode,
+                        variant = NeoPopVariant.DANGER,
+                        icon = Icons.Rounded.Lock,
+                        height = AeroSpace.TouchTarget,
+                        modifier = Modifier.fillMaxWidth(),
+                        contentDescriptionText = "VaultBank Secure Mode",
+                    )
+
+                    AnimatedVisibility(visible = secureModeEnabled) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(AeroRadius.RadiusMd))
+                                .background(if (darkThemeEnabled) Color(0xFF2B1418) else Color(0xFFFEE2E2))
+                                .border(1.dp, AeroColors.AccentDanger, RoundedCornerShape(AeroRadius.RadiusMd))
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(
+                                imageVector = AeroIcons.AccountBalance,
+                                contentDescription = null,
+                                tint = AeroColors.AccentDanger,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Column {
+                                Text(
+                                    text = "VaultBank Checking ••4821",
+                                    style = AeroType.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = if (darkThemeEnabled) Color(0xFFFECACA) else Color(0xFF7F1D1D),
+                                )
+                                Text(
+                                    text = "Protected screen — FLAG_SECURE active",
+                                    style = AeroType.caption,
+                                    color = if (darkThemeEnabled) Color(0xFFFCA5A5) else Color(0xFF991B1B),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Reset Test Lab Button
+            AeroNeoPopButton(
+                text = "Reset Test Lab",
+                onClick = onReset,
+                variant = NeoPopVariant.OBSIDIAN,
+                icon = Icons.Rounded.Refresh,
+                height = AeroSpace.TouchTarget,
+                modifier = Modifier.fillMaxWidth(),
+                contentDescriptionText = "Reset Test Lab",
+            )
+
+            Spacer(Modifier.height(AeroSpace.Space8))
+
+            // Scrollable 10-item Activity Feed
+            Text(
+                text = "SCROLLABLE ACTIVITY FEED",
+                style = AeroType.kicker,
+                color = textMuted,
+            )
+
+            Column(verticalArrangement = Arrangement.spacedBy(AeroSpace.Space8)) {
+                FEED_ITEMS.forEach { label ->
+                    val itemShape = RoundedCornerShape(AeroRadius.RadiusMd)
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(itemShape)
+                            .semantics { contentDescription = label }
+                            .clickable { onSelectFeedItem(label) },
+                        shape = itemShape,
+                        color = surface1,
+                        border = BorderStroke(1.dp, borderSubtle),
+                    ) {
+                        Text(
+                            text = label,
+                            style = AeroType.body,
+                            color = textPrimary,
+                            modifier = Modifier.padding(AeroSpace.Space16),
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(AeroSpace.Space24))
+        }
+    }
+}
+
+private val FEED_ITEMS = listOf(
+    "Receipt #1 · Blue Bottle Coffee",
+    "Receipt #2 · Metro Transit Pass",
+    "Note #3 · Weekend Hiking Checklist",
+    "Reminder #4 · Dentist at 3:00 PM",
+    "Receipt #5 · Fresh Market Groceries",
+    "Trip #6 · Airport Express Ticket",
+    "Note #7 · Packing List",
+    "Receipt #8 · Bookshop Order",
+    "Reminder #9 · Call Mom on Sunday",
+    "Note #10 · Bottom of Test Feed",
+)

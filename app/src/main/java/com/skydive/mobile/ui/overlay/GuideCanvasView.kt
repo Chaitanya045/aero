@@ -21,9 +21,9 @@ import kotlin.math.sin
 
 /**
  * Full-screen pass-through overlay canvas rendering:
- * 1. Ambient Edge Aura colored by [AgentState] (hidden when Idle).
- * 2. Hand-Drawn Guide Mode Highlight (animated dashed oval + curved arrow + pill label).
- * 3. Dry-Run Preview Box (dashed sky-blue box + "Dry-Run · 0 taps" badge).
+ * 1. Obsidian-harmonized triple-layer Ambient Edge Aura (1.5dp + 4dp + 10dp, 28dp radius).
+ * 2. Hand-Drawn Guide Mode Highlight (animated dashed oval + curved arrow + obsidian callout pill).
+ * 3. Dry-Run Preview Box (dashed cyan box + sharp obsidian "Dry-Run · 0 taps" badge).
  */
 class GuideCanvasView(context: Context) : View(context) {
 
@@ -64,49 +64,49 @@ class GuideCanvasView(context: Context) : View(context) {
 
     private val guideFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.argb(34, 56, 189, 248)
+        color = Color.argb(30, 34, 211, 238)
     }
     private val guideStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
-        strokeWidth = dp(3.2f)
-        color = COLOR_GUIDE_SKY
+        strokeWidth = dp(2.8f)
+        color = COLOR_LISTENING_CYAN
     }
     private val guideArrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
-        strokeWidth = dp(2.8f)
-        color = COLOR_GUIDE_SKY
+        strokeWidth = dp(2.4f)
+        color = COLOR_LISTENING_CYAN
     }
 
     private val dryRunFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.argb(36, 56, 189, 248)
+        color = Color.argb(30, 34, 211, 238)
     }
     private val dryRunStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
-        strokeWidth = dp(2.6f)
-        color = COLOR_GUIDE_SKY
+        strokeWidth = dp(2.2f)
+        color = COLOR_LISTENING_CYAN
     }
 
     private val pillBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.argb(238, 15, 23, 42)
+        color = COLOR_OBSIDIAN_BADGE
     }
     private val pillBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = dp(1.5f)
-        color = COLOR_GUIDE_SKY
+        strokeWidth = dp(1.2f)
+        color = COLOR_LISTENING_CYAN
     }
     private val pillTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        textSize = sp(13.5f)
+        color = COLOR_TEXT_PRIMARY
+        textSize = sp(13f)
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
     }
     private val pillSubPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#BAE6FD")
+        color = COLOR_TEXT_SECONDARY
         textSize = sp(11.5f)
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
     }
@@ -210,30 +210,33 @@ class GuideCanvasView(context: Context) : View(context) {
         dryRunAnnotation?.let { drawDryRunPreview(canvas, it, ox, oy) }
     }
 
+    /**
+     * Refined triple-layer obsidian-harmonized edge aura (10dp + 4dp + 1.5dp, 28dp radius).
+     */
     private fun drawAmbientEdgeAura(canvas: Canvas) {
         val baseColor = auraColorFor(currentState) ?: return
         val pulse = (0.5f + 0.5f * sin(animPhase * 2.0 * PI).toFloat())
-        val cornerRadius = dp(24f)
+        val cornerRadius = dp(28f)
 
-        val outerAlpha = (52 + (pulse * 42f)).toInt().coerceIn(0, 255)
-        val midAlpha = (95 + (pulse * 65f)).toInt().coerceIn(0, 255)
-        val innerAlpha = (165 + (pulse * 75f)).toInt().coerceIn(0, 255)
+        val outerAlpha = (38 + (pulse * 34f)).toInt().coerceIn(0, 255)
+        val midAlpha = (82 + (pulse * 56f)).toInt().coerceIn(0, 255)
+        val innerAlpha = (165 + (pulse * 70f)).toInt().coerceIn(0, 255)
 
-        val insetOuter = dp(6f)
+        val insetOuter = dp(5f)
         auraOuterPaint.color = withAlpha(baseColor, outerAlpha)
-        auraOuterPaint.strokeWidth = dp(12f)
+        auraOuterPaint.strokeWidth = dp(10f)
         auraRect.set(insetOuter, insetOuter, width - insetOuter, height - insetOuter)
         canvas.drawRoundRect(auraRect, cornerRadius, cornerRadius, auraOuterPaint)
 
-        val insetMid = dp(4f)
+        val insetMid = dp(2.5f)
         auraMidPaint.color = withAlpha(baseColor, midAlpha)
-        auraMidPaint.strokeWidth = dp(6f)
+        auraMidPaint.strokeWidth = dp(4f)
         auraRect.set(insetMid, insetMid, width - insetMid, height - insetMid)
         canvas.drawRoundRect(auraRect, cornerRadius, cornerRadius, auraMidPaint)
 
-        val insetInner = dp(2f)
+        val insetInner = dp(1f)
         auraInnerPaint.color = withAlpha(baseColor, innerAlpha)
-        auraInnerPaint.strokeWidth = dp(2.4f)
+        auraInnerPaint.strokeWidth = dp(1.5f)
         auraRect.set(insetInner, insetInner, width - insetInner, height - insetInner)
         canvas.drawRoundRect(auraRect, cornerRadius, cornerRadius, auraInnerPaint)
     }
@@ -253,13 +256,12 @@ class GuideCanvasView(context: Context) : View(context) {
 
         targetRect.set(left, top, right, bottom)
 
-        val dashLength = dp(11f)
+        val dashLength = dp(10f)
         val gapLength = dp(6f)
         val dashPhase = -animPhase * (dashLength + gapLength) * 3f
         guideStrokePaint.pathEffect = DashPathEffect(floatArrayOf(dashLength, gapLength), dashPhase)
 
-        // Subtle pulse expansion for the hand-drawn oval highlight.
-        val pulsePad = dp(2.5f) * sin(animPhase * 2.0 * PI).toFloat()
+        val pulsePad = dp(2f) * sin(animPhase * 2.0 * PI).toFloat()
         val ovalRect = RectF(
             targetRect.left - pulsePad,
             targetRect.top - pulsePad,
@@ -269,7 +271,6 @@ class GuideCanvasView(context: Context) : View(context) {
         canvas.drawOval(ovalRect, guideFillPaint)
         canvas.drawOval(ovalRect, guideStrokePaint)
 
-        // Compute anchored pill label above or below the target so it never clips off-screen.
         val titleText = guide.label.ifBlank { "Tap here" }.take(44)
         val subText = guide.spokenHint
             .takeIf { it.isNotBlank() && !it.equals(titleText, ignoreCase = true) }
@@ -285,7 +286,7 @@ class GuideCanvasView(context: Context) : View(context) {
         val pillHeight = vertPad * 2f + pillTitlePaint.textSize +
             (if (subText != null) pillSubPaint.textSize + lineGap else 0f)
 
-        val verticalGap = dp(42f)
+        val verticalGap = dp(40f)
         val placeAbove = targetRect.top - verticalGap - pillHeight >= dp(36f)
         val pillTop = if (placeAbove) {
             targetRect.top - verticalGap - pillHeight
@@ -297,12 +298,11 @@ class GuideCanvasView(context: Context) : View(context) {
 
         pillRect.set(pillLeft, pillTop, pillLeft + pillWidth, pillTop + pillHeight)
 
-        // Draw curved arrow connecting pill to the target oval.
         val startX = pillRect.centerX()
         val startY = if (placeAbove) pillRect.bottom else pillRect.top
         val endX = targetRect.centerX()
         val endY = if (placeAbove) ovalRect.top - dp(3f) else ovalRect.bottom + dp(3f)
-        val ctrlX = (startX + endX) / 2f + dp(20f) * (if (startX > width / 2f) -1f else 1f)
+        val ctrlX = (startX + endX) / 2f + dp(18f) * (if (startX > width / 2f) -1f else 1f)
         val ctrlY = (startY + endY) / 2f
 
         arrowPath.reset()
@@ -310,9 +310,8 @@ class GuideCanvasView(context: Context) : View(context) {
         arrowPath.quadTo(ctrlX, ctrlY, endX, endY)
         canvas.drawPath(arrowPath, guideArrowPaint)
 
-        // Arrowhead chevron aligned to end tangent.
         val angle = atan2((endY - ctrlY).toDouble(), (endX - ctrlX).toDouble())
-        val headLen = dp(10f)
+        val headLen = dp(9f)
         val wingAngle = Math.toRadians(28.0)
         canvas.drawLine(
             endX,
@@ -329,8 +328,7 @@ class GuideCanvasView(context: Context) : View(context) {
             guideArrowPaint,
         )
 
-        // Draw rounded pill label.
-        val pillRadius = dp(16f)
+        val pillRadius = dp(12f)
         canvas.drawRoundRect(pillRect, pillRadius, pillRadius, pillBgPaint)
         canvas.drawRoundRect(pillRect, pillRadius, pillRadius, pillBorderPaint)
 
@@ -356,11 +354,11 @@ class GuideCanvasView(context: Context) : View(context) {
         if (right <= left || bottom <= top) return
 
         targetRect.set(left, top, right, bottom)
-        val dash = dp(9f)
+        val dash = dp(8f)
         val gap = dp(5f)
         dryRunStrokePaint.pathEffect = DashPathEffect(floatArrayOf(dash, gap), -animPhase * (dash + gap) * 2f)
 
-        val boxRadius = dp(12f)
+        val boxRadius = dp(10f)
         canvas.drawRoundRect(targetRect, boxRadius, boxRadius, dryRunFillPaint)
         canvas.drawRoundRect(targetRect, boxRadius, boxRadius, dryRunStrokePaint)
 
@@ -368,12 +366,12 @@ class GuideCanvasView(context: Context) : View(context) {
             .replace(DRY_RUN_PREFIX_REGEX, "")
             .trim()
         val badgeText = if (cleanLabel.isNotBlank()) {
-            "Dry-Run · 0 taps · ${cleanLabel.take(28)}"
+            "DRY-RUN · 0 TAPS · ${cleanLabel.take(28)}"
         } else {
-            "Dry-Run · 0 taps"
+            "DRY-RUN · 0 TAPS"
         }
-        val horizPad = dp(11f)
-        val vertPad = dp(6f)
+        val horizPad = dp(12f)
+        val vertPad = dp(7f)
         val badgeW = (pillTitlePaint.measureText(badgeText) + horizPad * 2f).coerceAtMost(width - dp(24f))
         val badgeH = pillTitlePaint.textSize + vertPad * 2f
 
@@ -386,8 +384,8 @@ class GuideCanvasView(context: Context) : View(context) {
         val badgeLeft = targetRect.left.coerceIn(dp(12f), (width - badgeW - dp(12f)).coerceAtLeast(dp(12f)))
 
         pillRect.set(badgeLeft, badgeTop, badgeLeft + badgeW, badgeTop + badgeH)
-        canvas.drawRoundRect(pillRect, dp(12f), dp(12f), pillBgPaint)
-        canvas.drawRoundRect(pillRect, dp(12f), dp(12f), pillBorderPaint)
+        canvas.drawRoundRect(pillRect, dp(10f), dp(10f), pillBgPaint)
+        canvas.drawRoundRect(pillRect, dp(10f), dp(10f), pillBorderPaint)
         canvas.drawText(
             badgeText,
             pillRect.left + horizPad,
@@ -401,15 +399,14 @@ class GuideCanvasView(context: Context) : View(context) {
         is AgentState.Listening -> COLOR_LISTENING_CYAN
         is AgentState.Thinking -> COLOR_THINKING_VIOLET
         is AgentState.Acting -> COLOR_ACTING_EMERALD
-        is AgentState.Guiding -> COLOR_GUIDE_SKY
+        is AgentState.Guiding -> COLOR_LISTENING_CYAN
         is AgentState.AwaitingConfirm -> COLOR_CONFIRM_AMBER
         is AgentState.SecurePaused -> COLOR_ALERT_CRIMSON
         is AgentState.UserOverride -> COLOR_ALERT_CRIMSON
     }
 
-    private fun withAlpha(color: Int, alpha: Int): Int {
-        return Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color))
-    }
+    private fun withAlpha(color: Int, alpha: Int): Int =
+        Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color))
 
     private fun dp(value: Float): Float = value * density
     private fun sp(value: Float): Float =
@@ -417,11 +414,13 @@ class GuideCanvasView(context: Context) : View(context) {
 
     companion object {
         private val DRY_RUN_PREFIX_REGEX = Regex("^\\[DRY RUN]\\s*", RegexOption.IGNORE_CASE)
+        private val COLOR_OBSIDIAN_BADGE = Color.parseColor("#F2141416")
+        private val COLOR_TEXT_PRIMARY = Color.parseColor("#FAFAFA")
+        private val COLOR_TEXT_SECONDARY = Color.parseColor("#A1A1AA")
         private val COLOR_LISTENING_CYAN = Color.parseColor("#22D3EE")
         private val COLOR_THINKING_VIOLET = Color.parseColor("#A78BFA")
-        private val COLOR_ACTING_EMERALD = Color.parseColor("#10B981")
-        private val COLOR_GUIDE_SKY = Color.parseColor("#38BDF8")
-        private val COLOR_CONFIRM_AMBER = Color.parseColor("#F59E0B")
-        private val COLOR_ALERT_CRIMSON = Color.parseColor("#EF4444")
+        private val COLOR_ACTING_EMERALD = Color.parseColor("#06C270")
+        private val COLOR_CONFIRM_AMBER = Color.parseColor("#F08D32")
+        private val COLOR_ALERT_CRIMSON = Color.parseColor("#EE4D37")
     }
 }

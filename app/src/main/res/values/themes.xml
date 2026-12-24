@@ -1,9 +1,10 @@
 <resources>
-    <style name="Theme.SkydiveMobile" parent="Theme.Material3.DayNight.NoActionBar">
-        <item name="colorPrimary">#3B82F6</item>
-        <item name="colorOnPrimary">#FFFFFF</item>
-        <item name="colorSecondary">#10B981</item>
-        <item name="android:statusBarColor">#0D111A</item>
-        <item name="android:navigationBarColor">#0D111A</item>
+    <style name="Theme.SkydiveMobile" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">#FAFAFA</item>
+        <item name="colorOnPrimary">#0D0D0D</item>
+        <item name="colorSecondary">#06C270</item>
+        <item name="android:windowBackground">#0D0D0D</item>
+        <item name="android:statusBarColor">#0D0D0D</item>
+        <item name="android:navigationBarColor">#0D0D0D</item>
     </style>
 </resources>
