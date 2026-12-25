@@ -21,6 +21,7 @@ data class TargetSpec(
 
 enum class TargetMatchStrategy {
     UID,
+    NODE_ID,
     VIEW_ID_AND_TEXT,
     VIEW_ID,
     EXACT_LABEL,
@@ -70,6 +71,14 @@ class TargetResolver {
         if (wantUid.isNotEmpty()) {
             prioritized.firstOrNull { it.uid == wantUid }?.let { node ->
                 return buildResolved(node, TargetMatchStrategy.UID, safeW, safeH, spec)
+            }
+        }
+
+        // 2. Exact nodeId match.
+        val wantNodeId = spec.nodeId
+        if (wantNodeId != null) {
+            prioritized.firstOrNull { it.id == wantNodeId }?.let { node ->
+                return buildResolved(node, TargetMatchStrategy.NODE_ID, safeW, safeH, spec)
             }
         }
 
@@ -126,7 +135,8 @@ class TargetResolver {
                 if (effectiveDist <= maxNormDistance) {
                     val isBetter = when {
                         bestNode == null -> true
-                        node.windowLayer > bestLayer && effectiveDist <= bestEdgeDist + 20.0 -> true
+                        node.windowLayer > bestLayer -> effectiveDist <= bestEdgeDist + 20.0
+                        node.windowLayer < bestLayer -> bestEdgeDist > 0.0 && effectiveDist + 20.0 < bestEdgeDist
                         effectiveDist < bestEdgeDist - 1e-6 -> true
                         kotlin.math.abs(effectiveDist - bestEdgeDist) <= 1e-6 && centerDist < bestCenterDist -> true
                         else -> false

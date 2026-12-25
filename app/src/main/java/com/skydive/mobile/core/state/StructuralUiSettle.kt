@@ -3,6 +3,7 @@ package com.skydive.mobile.core.state
 import com.skydive.mobile.core.model.ScreenSnapshot
 import com.skydive.mobile.core.model.UiAction
 import com.skydive.mobile.core.perception.AccessibilityTraversalGuard
+import com.skydive.mobile.core.safety.PiiRedactor
 import java.security.MessageDigest
 import java.util.Locale
 
@@ -124,7 +125,7 @@ class StructuralUiSettle {
  */
 class MutatingActionIdempotencyLock(
     private val cooldownMs: Long = DEFAULT_COOLDOWN_MS,
-    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
 
     private data class Key(
@@ -141,6 +142,7 @@ class MutatingActionIdempotencyLock(
 
     private val locks = LinkedHashMap<Key, LockRecord>()
 
+    @Synchronized
     fun recordAccepted(
         packageName: String,
         targetUidOrLabel: String,
@@ -158,6 +160,7 @@ class MutatingActionIdempotencyLock(
         )
     }
 
+    @Synchronized
     fun checkExecution(
         packageName: String,
         targetUidOrLabel: String,
@@ -170,7 +173,7 @@ class MutatingActionIdempotencyLock(
         val record = locks[key] ?: return IdempotencyDecision.Allow
 
         val elapsed = nowMs - record.acceptedAtMs
-        if (elapsed >= cooldownMs) {
+        if (elapsed < 0L || elapsed >= cooldownMs) {
             locks.remove(key)
             return IdempotencyDecision.Allow
         }
@@ -193,6 +196,7 @@ class MutatingActionIdempotencyLock(
     /**
      * Releases the lock after explicit user re-confirmation.
      */
+    @Synchronized
     fun releaseOnExplicitConfirm(
         packageName: String,
         targetUidOrLabel: String,
@@ -201,6 +205,7 @@ class MutatingActionIdempotencyLock(
         locks.remove(makeKey(packageName, targetUidOrLabel, actionSignature))
     }
 
+    @Synchronized
     fun reset() {
         locks.clear()
     }
@@ -209,7 +214,8 @@ class MutatingActionIdempotencyLock(
         val it = locks.entries.iterator()
         while (it.hasNext()) {
             val entry = it.next()
-            if (nowMs - entry.value.acceptedAtMs >= cooldownMs) {
+            val elapsed = nowMs - entry.value.acceptedAtMs
+            if (elapsed < 0L || elapsed >= cooldownMs) {
                 it.remove()
             }
         }
@@ -229,19 +235,19 @@ class MutatingActionIdempotencyLock(
         const val DEFAULT_COOLDOWN_MS = 5_000L
 
         private val DELETE_WORDS = Regex(
-            "(?<!\\p{L})(?:delete|remove|erase|discard|trash|eliminar|borrar|supprimer|löschen)(?!\\p{L})",
+            "(?:(?<!\\p{L})(?:delete|remove|erase|discard|trash|eliminar|borrar|supprimer|löschen)(?!\\p{L})|हटाएं|हटाएँ|मिटाएं|मिटाएँ|डिलीट|अनइंस्टॉल)",
             RegexOption.IGNORE_CASE,
         )
         private val PAYMENT_WORDS = Regex(
-            "(?<!\\p{L})(?:pay|purchase|buy|checkout|transfer|wire|pagar|payer|bezahlen)(?!\\p{L})|[$€£₹]",
+            "(?:(?<!\\p{L})(?:pay|purchase|buy|checkout|transfer|wire|pagar|payer|bezahlen)(?!\\p{L})|[$€£₹¥]|भुगतान|पेमेंट|खरीदें|ट्रांसफर)",
             RegexOption.IGNORE_CASE,
         )
         private val SEND_WORDS = Regex(
-            "(?<!\\p{L})(?:send|post|publish|enviar|envoyer|senden)(?!\\p{L})",
+            "(?:(?<!\\p{L})(?:send|post|publish|enviar|envoyer|senden)(?!\\p{L})|भेजें|भेजे|पोस्ट)",
             RegexOption.IGNORE_CASE,
         )
         private val SUBMIT_WORDS = Regex(
-            "(?<!\\p{L})(?:submit|confirm|place order|confirmar|bestätigen)(?!\\p{L})",
+            "(?:(?<!\\p{L})(?:submit|confirm|place order|confirmar|confirmer|bestätigen)(?!\\p{L})|पुष्टि करें)",
             RegexOption.IGNORE_CASE,
         )
 
@@ -249,11 +255,13 @@ class MutatingActionIdempotencyLock(
             if (action is UiAction.TypeText && action.submit) {
                 return MutatingCategory.SUBMIT
             }
-            val text = buildString {
-                append(targetLabel).append(' ')
-                append(action.intentReason).append(' ')
-                if (action is UiAction.Tap) append(action.label)
-            }
+            val text = PiiRedactor.stripInvisibleChars(
+                buildString {
+                    append(targetLabel).append(' ')
+                    append(action.intentReason).append(' ')
+                    if (action is UiAction.Tap) append(action.label)
+                },
+            )
             return when {
                 DELETE_WORDS.containsMatchIn(text) -> MutatingCategory.DELETE
                 PAYMENT_WORDS.containsMatchIn(text) -> MutatingCategory.PAYMENT

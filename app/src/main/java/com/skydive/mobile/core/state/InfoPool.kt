@@ -54,34 +54,36 @@ class InfoPool(
     private val maxStepSummaries: Int = DEFAULT_MAX_STEP_SUMMARIES,
     private val maxImportantNotes: Int = DEFAULT_MAX_NOTES,
 ) {
-    var goal: String = ""
-        private set
+    private val lock = Any()
+
+    private var _goal: String = ""
+    val goal: String get() = synchronized(lock) { _goal }
 
     private val _planSteps = mutableListOf<String>()
-    val planSteps: List<String> get() = _planSteps.toList()
+    val planSteps: List<String> get() = synchronized(lock) { _planSteps.toList() }
 
     private val _stepSummaries = mutableListOf<StepSummary>()
-    val stepSummaries: List<StepSummary> get() = _stepSummaries.toList()
+    val stepSummaries: List<StepSummary> get() = synchronized(lock) { _stepSummaries.toList() }
 
     private val _importantNotes = mutableListOf<String>()
-    val importantNotes: List<String> get() = _importantNotes.toList()
+    val importantNotes: List<String> get() = synchronized(lock) { _importantNotes.toList() }
 
     private val _installedAppCatalog = mutableListOf<AppCatalogEntry>()
-    val installedAppCatalog: List<AppCatalogEntry> get() = _installedAppCatalog.toList()
+    val installedAppCatalog: List<AppCatalogEntry> get() = synchronized(lock) { _installedAppCatalog.toList() }
 
-    var pendingAskUser: PendingAskUserContext? = null
-        private set
+    private var _pendingAskUser: PendingAskUserContext? = null
+    val pendingAskUser: PendingAskUserContext? get() = synchronized(lock) { _pendingAskUser }
 
-    fun startTask(goal: String, planSteps: List<String> = emptyList()) {
-        this.goal = goal.trim()
+    fun startTask(goal: String, planSteps: List<String> = emptyList()) = synchronized(lock) {
+        _goal = goal.trim()
         _planSteps.clear()
         _planSteps.addAll(planSteps.map { it.trim() }.filter { it.isNotEmpty() })
         _stepSummaries.clear()
         _importantNotes.clear()
-        pendingAskUser = null
+        _pendingAskUser = null
     }
 
-    fun updatePlan(steps: List<String>) {
+    fun updatePlan(steps: List<String>) = synchronized(lock) {
         _planSteps.clear()
         _planSteps.addAll(steps.map { it.trim() }.filter { it.isNotEmpty() })
     }
@@ -91,7 +93,7 @@ class InfoPool(
         actionSummary: String,
         outcome: String,
         packageName: String,
-    ) {
+    ) = synchronized(lock) {
         _stepSummaries.add(
             StepSummary(
                 stepIndex = stepIndex,
@@ -105,9 +107,9 @@ class InfoPool(
         }
     }
 
-    fun addNote(note: String) {
+    fun addNote(note: String) = synchronized(lock) {
         val cleaned = note.trim()
-        if (cleaned.isEmpty()) return
+        if (cleaned.isEmpty()) return@synchronized
         if (cleaned !in _importantNotes) {
             _importantNotes.add(cleaned)
             while (_importantNotes.size > maxImportantNotes) {
@@ -116,7 +118,7 @@ class InfoPool(
         }
     }
 
-    fun setInstalledAppCatalog(entries: List<AppCatalogEntry>) {
+    fun setInstalledAppCatalog(entries: List<AppCatalogEntry>) = synchronized(lock) {
         _installedAppCatalog.clear()
         _installedAppCatalog.addAll(entries)
     }
@@ -129,33 +131,33 @@ class InfoPool(
         stepIndex: Int,
         packageName: String,
         nowMs: Long = 0L,
-    ): PendingAskUserContext {
+    ): PendingAskUserContext = synchronized(lock) {
         val ctx = PendingAskUserContext(
-            originalGoal = goal,
+            originalGoal = _goal,
             question = question.trim(),
             stepIndex = stepIndex,
             packageName = packageName,
             planSteps = _planSteps.toList(),
             createdAtMs = nowMs,
         )
-        pendingAskUser = ctx
-        return ctx
+        _pendingAskUser = ctx
+        ctx
     }
 
     /**
      * Resumes the suspended task using the user's answer, preserving [PendingAskUserContext.originalGoal]
      * and recording the answer in [importantNotes].
      */
-    fun resumeFromUserAnswer(userAnswer: String): ResumedAskUserContext? {
-        val pending = pendingAskUser ?: return null
+    fun resumeFromUserAnswer(userAnswer: String): ResumedAskUserContext? = synchronized(lock) {
+        val pending = _pendingAskUser ?: return@synchronized null
         val answerClean = userAnswer.trim()
-        goal = pending.originalGoal
+        _goal = pending.originalGoal
         if (_planSteps.isEmpty() && pending.planSteps.isNotEmpty()) {
             _planSteps.addAll(pending.planSteps)
         }
         addNote("User answered '${pending.question}': $answerClean")
-        pendingAskUser = null
-        return ResumedAskUserContext(
+        _pendingAskUser = null
+        ResumedAskUserContext(
             restoredGoal = pending.originalGoal,
             question = pending.question,
             userAnswer = answerClean,
@@ -171,51 +173,53 @@ class InfoPool(
         maxRecentSteps: Int = 8,
         maxNotes: Int = 8,
         maxApps: Int = 20,
-    ): String = buildString {
-        if (goal.isNotBlank()) {
-            append("Goal: ").append(goal).append('\n')
-        }
-        if (_planSteps.isNotEmpty()) {
-            append("Plan:\n")
-            _planSteps.forEachIndexed { idx, step ->
-                append("  ").append(idx + 1).append(". ").append(step).append('\n')
+    ): String = synchronized(lock) {
+        buildString {
+            if (_goal.isNotBlank()) {
+                append("Goal: ").append(_goal).append('\n')
             }
-        }
-        if (_stepSummaries.isNotEmpty()) {
-            append("Recent Steps:\n")
-            _stepSummaries.takeLast(maxRecentSteps).forEach { s ->
-                append("  #").append(s.stepIndex)
-                    .append(" [").append(s.packageName).append("] ")
-                    .append(s.actionSummary).append(" -> ").append(s.outcome).append('\n')
+            if (_planSteps.isNotEmpty()) {
+                append("Plan:\n")
+                _planSteps.forEachIndexed { idx, step ->
+                    append("  ").append(idx + 1).append(". ").append(step).append('\n')
+                }
             }
-        }
-        if (_importantNotes.isNotEmpty()) {
-            append("Notes:\n")
-            _importantNotes.takeLast(maxNotes).forEach { note ->
-                append("  - ").append(note).append('\n')
+            if (_stepSummaries.isNotEmpty()) {
+                append("Recent Steps:\n")
+                _stepSummaries.takeLast(maxRecentSteps).forEach { s ->
+                    append("  #").append(s.stepIndex)
+                        .append(" [").append(s.packageName).append("] ")
+                        .append(s.actionSummary).append(" -> ").append(s.outcome).append('\n')
+                }
             }
-        }
-        if (_installedAppCatalog.isNotEmpty()) {
-            append("Installed Apps: ")
-            append(
-                _installedAppCatalog.take(maxApps).joinToString(", ") { entry ->
-                    if (entry.deepLinks.isEmpty()) {
-                        "${entry.appName}(${entry.packageName})"
-                    } else {
-                        "${entry.appName}(${entry.packageName}; links=${entry.deepLinks.take(2).joinToString("|")})"
-                    }
-                },
-            )
-            append('\n')
+            if (_importantNotes.isNotEmpty()) {
+                append("Notes:\n")
+                _importantNotes.takeLast(maxNotes).forEach { note ->
+                    append("  - ").append(note).append('\n')
+                }
+            }
+            if (_installedAppCatalog.isNotEmpty()) {
+                append("Installed Apps: ")
+                append(
+                    _installedAppCatalog.take(maxApps).joinToString(", ") { entry ->
+                        if (entry.deepLinks.isEmpty()) {
+                            "${entry.appName}(${entry.packageName})"
+                        } else {
+                            "${entry.appName}(${entry.packageName}; links=${entry.deepLinks.take(2).joinToString("|")})"
+                        }
+                    },
+                )
+                append('\n')
+            }
         }
     }
 
-    fun reset() {
-        goal = ""
+    fun reset() = synchronized(lock) {
+        _goal = ""
         _planSteps.clear()
         _stepSummaries.clear()
         _importantNotes.clear()
-        pendingAskUser = null
+        _pendingAskUser = null
     }
 
     /**

@@ -92,6 +92,40 @@ class SafetyGate {
             )
         }
 
+        val matchedNode = resolveTargetNode(action, snapshot)
+
+        // 3c. Indirect Prompt Injection Guard: runs BEFORE OpenApp auto-Allow so injected screen text
+        // (including hidden hint/stateDesc) cannot hijack app/link launches or high-risk actions.
+        val rawScreenText = buildString {
+            snapshot.nodes.forEach { n ->
+                if (n.text.isNotBlank()) append(n.text).append(' ')
+                if (n.contentDesc.isNotBlank()) append(n.contentDesc).append(' ')
+                if (n.hint.isNotBlank()) append(n.hint).append(' ')
+                if (n.stateDesc.isNotBlank()) append(n.stateDesc).append(' ')
+            }
+        }
+        if (sanitizeAndDetectPromptInjection(rawScreenText)) {
+            if (action is UiAction.OpenApp) {
+                val explicitUserAppLaunch = action.deepLinkUri.isNullOrBlank() &&
+                    action.appName.isNotBlank() &&
+                    Regex("(?i)\\bopen\\s+${Regex.escape(action.appName.trim())}\\b").containsMatchIn(userCommand)
+                if (!explicitUserAppLaunch) {
+                    return SafetyDecision.Block(
+                        reason = "Blocked suspected indirect prompt injection attempting to launch an app or link.",
+                    )
+                }
+            } else {
+                val actionText = buildActionText(action, matchedNode)
+                val actionRisk = detectIrreversibleCategory(actionText)
+                val userRisk = detectIrreversibleCategory(userCommand)
+                if (actionRisk != null && actionRisk != userRisk) {
+                    return SafetyDecision.Block(
+                        reason = "Blocked suspected indirect prompt injection attempting an unauthorized action.",
+                    )
+                }
+            }
+        }
+
         // 3b. Deep-link scheme & Android Settings intent guard.
         if (action is UiAction.OpenApp && !action.deepLinkUri.isNullOrBlank()) {
             val uri = action.deepLinkUri.trim()
@@ -122,26 +156,6 @@ class SafetyGate {
         // Non-mutating or pure navigation actions (and non-submitting TypeText) do not require confirmation.
         if (!requiresIrreversibleCheck(action)) {
             return SafetyDecision.Allow
-        }
-
-        val matchedNode = resolveTargetNode(action, snapshot)
-
-        // 3c. Indirect Prompt Injection Guard: block misaligned high-risk actions triggered by injected screen text.
-        val rawScreenText = buildString {
-            snapshot.nodes.forEach { n ->
-                if (n.text.isNotBlank()) append(n.text).append(' ')
-                if (n.contentDesc.isNotBlank()) append(n.contentDesc).append(' ')
-            }
-        }
-        if (sanitizeAndDetectPromptInjection(rawScreenText)) {
-            val actionText = buildActionText(action, matchedNode)
-            val actionRisk = detectIrreversibleCategory(actionText)
-            val userRisk = detectIrreversibleCategory(userCommand)
-            if (actionRisk != null && actionRisk != userRisk) {
-                return SafetyDecision.Block(
-                    reason = "Blocked suspected indirect prompt injection attempting an unauthorized action.",
-                )
-            }
         }
 
         // 3d. Runtime permission / package installer / Device Admin grant gate.
@@ -279,31 +293,47 @@ class SafetyGate {
 
     /**
      * Checks whether a deep-link URI or Android settings action is safe to launch without confirmation.
-     * Enforces strict `^android\.settings\.[A-Z0-9_]+$` validation and excludes privileged settings.
+     * Enforces strict `^android\.settings\.[A-Z0-9_]+$` validation against an explicit allowlist of benign settings,
+     * and rejects whitespace, control characters, or empty hosts on `http://`, `https://`, and `geo:`.
      */
     fun isSafeDeepLink(rawUri: String): Boolean {
         val trimmed = PiiRedactor.stripInvisibleChars(rawUri).trim()
         if (trimmed.isEmpty()) return false
+        if (trimmed.any { it.isWhitespace() || it.isISOControl() }) return false
+
         val lower = trimmed.lowercase(Locale.ROOT)
-        if (lower.startsWith("https://") || lower.startsWith("http://") || lower.startsWith("geo:")) {
-            return true
+        if (lower.startsWith("https://") || lower.startsWith("http://")) {
+            return hasValidHttpHost(trimmed)
+        }
+        if (lower.startsWith("geo:")) {
+            return trimmed.length > 4
         }
         if (lower.startsWith("android.settings.")) {
             if (!STRICT_ANDROID_SETTINGS_REGEX.matches(trimmed)) {
                 return false
             }
-            return !isPrivilegedSettingsIntent(trimmed)
+            val actionSuffix = trimmed.removePrefix("android.settings.")
+            return actionSuffix in SAFE_ANDROID_SETTINGS_ACTIONS
         }
         return false
     }
 
     private fun isBlockedDangerousDeepLink(rawUri: String): Boolean {
         val trimmed = PiiRedactor.stripInvisibleChars(rawUri).trim()
+        if (trimmed.isEmpty()) return true
+        if (trimmed.any { it.isWhitespace() || it.isISOControl() }) return true
+
         val lower = trimmed.lowercase(Locale.ROOT)
         if (lower.startsWith("javascript:") ||
             lower.startsWith("file:") ||
             lower.startsWith("content:")
         ) {
+            return true
+        }
+        if ((lower.startsWith("https://") || lower.startsWith("http://")) && !hasValidHttpHost(trimmed)) {
+            return true
+        }
+        if (lower.startsWith("geo:") && trimmed.length <= 4) {
             return true
         }
         if (lower.startsWith("android.settings.") && !STRICT_ANDROID_SETTINGS_REGEX.matches(trimmed)) {
@@ -312,11 +342,28 @@ class SafetyGate {
         return false
     }
 
+    private fun hasValidHttpHost(trimmedUri: String): Boolean {
+        val afterScheme = trimmedUri.substringAfter("://", missingDelimiterValue = "")
+        if (afterScheme.isEmpty()) return false
+        val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+        if (authority.isEmpty()) return false
+        val hostPort = authority.substringAfterLast('@')
+        if (hostPort.isEmpty()) return false
+        val host = if (hostPort.startsWith('[')) {
+            val closeIdx = hostPort.indexOf(']')
+            if (closeIdx <= 1) return false
+            hostPort.substring(1, closeIdx)
+        } else {
+            hostPort.substringBefore(':')
+        }
+        return host.isNotBlank() && !host.startsWith('.') && host != "." && host != ".."
+    }
+
     private fun isPrivilegedSettingsIntent(uri: String): Boolean {
-        val upper = uri.trim().uppercase(Locale.ROOT)
-        if (!upper.startsWith("ANDROID.SETTINGS.")) return false
-        val actionSuffix = upper.removePrefix("ANDROID.SETTINGS.")
-        return PRIVILEGED_SETTINGS_MARKERS.any { actionSuffix.contains(it) }
+        val trimmed = PiiRedactor.stripInvisibleChars(uri).trim()
+        if (!STRICT_ANDROID_SETTINGS_REGEX.matches(trimmed)) return false
+        val actionSuffix = trimmed.removePrefix("android.settings.")
+        return actionSuffix !in SAFE_ANDROID_SETTINGS_ACTIONS
     }
 
     private fun checkSelfClick(
@@ -372,7 +419,8 @@ class SafetyGate {
     }
 
     private fun isGenericConfirmLabel(label: String): Boolean {
-        val normalized = label.trim().trimEnd('.', '!', '?').trim().lowercase(Locale.ROOT)
+        val cleaned = PiiRedactor.stripInvisibleChars(label)
+        val normalized = cleaned.trim().trimEnd('.', '!', '?', '।').trim().lowercase(Locale.ROOT)
         return normalized.isEmpty() || normalized in GENERIC_CONFIRM_WORDS
     }
 
@@ -420,15 +468,41 @@ class SafetyGate {
             return false
         }
 
-        val targetText = buildActionText(action, matchedNode).trim().lowercase(Locale.ROOT)
-        if (DENY_OR_CANCEL_REGEX.containsMatchIn(targetText)) {
+        // Security-critical: when matchedNode != null, evaluate deny/cancel strictly against matchedNode's
+        // own text/contentDesc (NEVER untrusted action.label), and ensure no positive grant verb remains.
+        if (matchedNode != null) {
+            val nodeText = PiiRedactor.stripInvisibleChars(
+                buildString {
+                    if (matchedNode.text.isNotBlank()) append(matchedNode.text).append(' ')
+                    if (matchedNode.contentDesc.isNotBlank()) append(matchedNode.contentDesc)
+                },
+            ).trim().lowercase(Locale.ROOT)
+            val nodeWithoutDeny = DENY_OR_CANCEL_REGEX.replace(nodeText, " ")
+            if (DENY_OR_CANCEL_REGEX.containsMatchIn(nodeText) &&
+                !SYSTEM_GRANT_REGEX.containsMatchIn(nodeWithoutDeny)
+            ) {
+                return false
+            }
+            if (isPermissionPkg || screenIndicatesDeviceAdmin) {
+                return true
+            }
+            return SYSTEM_GRANT_REGEX.containsMatchIn(nodeWithoutDeny)
+        }
+
+        val actionText = PiiRedactor.stripInvisibleChars(buildActionText(action, null))
+            .trim()
+            .lowercase(Locale.ROOT)
+        val actionWithoutDeny = DENY_OR_CANCEL_REGEX.replace(actionText, " ")
+        if (DENY_OR_CANCEL_REGEX.containsMatchIn(actionText) &&
+            !SYSTEM_GRANT_REGEX.containsMatchIn(actionWithoutDeny)
+        ) {
             return false
         }
         if (isPermissionPkg || screenIndicatesDeviceAdmin) {
             return true
         }
         // For general SYSTEM dialog nodes merged over another app, require confirm on grant/allow/install/activate verbs.
-        return SYSTEM_GRANT_REGEX.containsMatchIn(targetText)
+        return SYSTEM_GRANT_REGEX.containsMatchIn(actionWithoutDeny)
     }
 
     private fun buildActionText(action: UiAction, matchedNode: UiNode?): String = buildString {
@@ -490,13 +564,23 @@ class SafetyGate {
             if (action.nodeId != null) {
                 snapshot.nodes.firstOrNull { it.id == action.nodeId }
             } else {
-                snapshot.nodes.firstOrNull { it.bounds.contains(action.x, action.y) }
+                findBestNodeAtPoint(snapshot.nodes, action.x, action.y)
             }
         }
-        is UiAction.LongPress -> snapshot.nodes.firstOrNull { it.bounds.contains(action.x, action.y) }
+        is UiAction.LongPress -> findBestNodeAtPoint(snapshot.nodes, action.x, action.y)
         is UiAction.TypeText -> action.targetNodeId?.let { id -> snapshot.nodes.firstOrNull { it.id == id } }
         else -> null
     }
+
+    private fun findBestNodeAtPoint(nodes: List<UiNode>, x: Int, y: Int): UiNode? =
+        nodes
+            .filter { it.bounds.contains(x, y) }
+            .sortedWith(
+                compareByDescending<UiNode> { it.windowLayer }
+                    .thenByDescending { if (it.clickable || it.editable || it.checkable) 1 else 0 }
+                    .thenBy { it.bounds.width.toLong() * it.bounds.height.toLong() },
+            )
+            .firstOrNull()
 
     private fun detectIrreversibleCategory(text: String): IrreversibleCategory? {
         val cleaned = PiiRedactor.stripInvisibleChars(text)
@@ -617,22 +701,22 @@ class SafetyGate {
 
         private val STRICT_ANDROID_SETTINGS_REGEX = Regex("^android\\.settings\\.[A-Z0-9_]+$")
 
-        private val PRIVILEGED_SETTINGS_MARKERS = listOf(
-            "ACCESSIBILITY",
-            "SECURITY",
-            "DEVICE_ADMIN",
-            "APPLICATION_DEVELOPMENT",
-            "MANAGE_ALL_FILES",
-            "MANAGE_APP_ALL_FILES",
-            "ACTION_MANAGE_OVERLAY",
-            "MANAGE_OVERLAY",
-            "PRIVACY",
-            "ADD_ACCOUNT",
-            "NOTIFICATION_LISTENER",
-            "USAGE_ACCESS",
-            "UNKNOWN_APP_SOURCES",
-            "BIOMETRIC",
-            "VPN",
+        private val SAFE_ANDROID_SETTINGS_ACTIONS = setOf(
+            "WIFI_SETTINGS",
+            "BLUETOOTH_SETTINGS",
+            "DISPLAY_SETTINGS",
+            "SOUND_SETTINGS",
+            "BATTERY_SAVER_SETTINGS",
+            "DATE_SETTINGS",
+            "LOCALE_SETTINGS",
+            "AIRPLANE_MODE_SETTINGS",
+            "NFC_SETTINGS",
+            "CAST_SETTINGS",
+            "NIGHT_DISPLAY_SETTINGS",
+            "ZEN_MODE_SETTINGS",
+            "DATA_ROAMING_SETTINGS",
+            "WIRELESS_SETTINGS",
+            "SETTINGS",
         )
 
         private val SYSTEM_PERMISSION_PACKAGES = listOf(
@@ -648,12 +732,12 @@ class SafetyGate {
         )
 
         private val DENY_OR_CANCEL_REGEX = Regex(
-            "(?<!\\p{L})(?:deny|don't allow|dont allow|cancel|decline|no thanks|dismiss|never|rechazar|cancelar|ablehnen|annuler)(?!\\p{L})",
+            "(?<!\\p{L})(?:deny|don['’]?t allow|do not allow|cancel|decline|no thanks|dismiss|never|rechazar|cancelar|ablehnen|annuler)(?!\\p{L})",
             RegexOption.IGNORE_CASE,
         )
 
         private val SYSTEM_GRANT_REGEX = Regex(
-            "(?<!\\p{L})(?:allow|while using|only this time|grant|install|activate|enable|continue|ok|accept|permitir|erlauben|autoriser)(?!\\p{L})",
+            "(?:(?<!\\p{L})(?:allow|while using|only this time|grant|install|update|activate|enable|continue|ok|accept|permitir|instalar|erlauben|installieren|autoriser|installer)(?!\\p{L})|अनुमति|इंस्टॉल)",
             RegexOption.IGNORE_CASE,
         )
 
@@ -763,6 +847,24 @@ class SafetyGate {
             "remove",
             "transfer",
             "proceed",
+            // Spanish
+            "continuar",
+            "aceptar",
+            "siguiente",
+            "confirmar",
+            // German
+            "weiter",
+            "bestätigen",
+            "fortfahren",
+            // French
+            "suivant",
+            "valider",
+            "confirmer",
+            // Hindi
+            "जारी रखें",
+            "आगे बढ़ें",
+            "पुष्टि करें",
+            "ठीक है",
         )
     }
 }

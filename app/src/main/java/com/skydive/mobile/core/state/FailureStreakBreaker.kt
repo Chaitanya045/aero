@@ -27,6 +27,7 @@ class FailureStreakBreaker(
     private var sameKeyStreak: Int = 0
     private var totalConsecutiveFailures: Int = 0
 
+    @Synchronized
     fun recordOutcome(
         toolName: String,
         errorOrScreenDigest: String,
@@ -78,10 +79,13 @@ class FailureStreakBreaker(
         )
     }
 
+    @Synchronized
     fun currentStreak(): Int = sameKeyStreak
 
+    @Synchronized
     fun totalFailureStreak(): Int = totalConsecutiveFailures
 
+    @Synchronized
     fun reset() {
         lastFailureKey = null
         sameKeyStreak = 0

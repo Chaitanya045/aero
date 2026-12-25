@@ -474,4 +474,172 @@ class PerceptionAndPrivacyTest {
         assertNotNull(BankingAppMatcher.isPaymentOrFintechPackage("com.example.quickpay"))
         assertTrue(BankingAppMatcher.isPaymentOrFintechPackage("com.example.quickpay"))
     }
+
+    @Test
+    fun piiRedactorRedactsPanWithTrailingExpiryOrCvvAndNewlineAadhaarWithoutFalseMatchingNonLuhn() {
+        val panExpiry = redactor.redactText("Card 4532 1234 5678 9014 08/29")
+        assertTrue(panExpiry.redacted)
+        assertFalse(panExpiry.text.contains("4532 1234 5678 9014"))
+        assertTrue(panExpiry.text.contains(PiiRedactor.MASK_CARD))
+        assertTrue(panExpiry.text.contains("08/29"))
+
+        val panNewlineExpiry = redactor.redactText("4532 1234 5678 9014\n08/29")
+        assertTrue(panNewlineExpiry.redacted)
+        assertEquals("${PiiRedactor.MASK_CARD}\n08/29", panNewlineExpiry.text)
+
+        val panTrailingCvv = redactor.redactText("4532 1234 5678 9014 742")
+        assertTrue(panTrailingCvv.redacted)
+        assertFalse(panTrailingCvv.text.contains("4532 1234 5678 9014"))
+        assertTrue(panTrailingCvv.text.contains(PiiRedactor.MASK_CARD))
+
+        val amexWithCid = redactor.redactText("3782 822463 10005 1234")
+        assertTrue(amexWithCid.redacted)
+        assertFalse(amexWithCid.text.contains("3782 822463 10005"))
+        assertTrue(amexWithCid.text.contains(PiiRedactor.MASK_CARD))
+
+        val aadhaarBeforeNewline = redactor.redactText("4821 9304 1122\n08/29")
+        assertTrue(aadhaarBeforeNewline.redacted)
+        assertEquals("${PiiRedactor.MASK_ID}\n08/29", aadhaarBeforeNewline.text)
+
+        val aadhaarAfterNewline = redactor.redactText("2026\n4821 9304 1122")
+        assertTrue(aadhaarAfterNewline.redacted)
+        assertEquals("2026\n${PiiRedactor.MASK_ID}", aadhaarAfterNewline.text)
+
+        // Non-Luhn 16-digit serial must still NOT be falsely redacted.
+        val nonLuhn = redactor.redactText("Serial: 4532 1234 5678 9013")
+        assertFalse(nonLuhn.redacted)
+        assertEquals("Serial: 4532 1234 5678 9013", nonLuhn.text)
+    }
+
+    @Test
+    fun piiRedactorMasksCrossFieldCvvOtpPinFromMetadataAndEmitsPaddedRect() {
+        val snapshot = ScreenSnapshot(
+            generation = 1L,
+            timestampMs = 1000L,
+            packageName = "com.example.checkout",
+            screenWidth = 1080,
+            screenHeight = 2400,
+            nodes = listOf(
+                UiNode(id = 1, text = "742", hint = "Enter CVV", bounds = UiRect(100, 200, 300, 280), editable = true),
+                UiNode(id = 2, text = "839201", viewId = "com.example.checkout:id/et_otp_input", bounds = UiRect(100, 320, 500, 400), editable = true),
+                UiNode(id = 3, text = "482910", contentDesc = "Verification code", bounds = UiRect(100, 440, 500, 520), editable = true),
+                UiNode(id = 4, text = "9944", stateDesc = "PIN entry", bounds = UiRect(100, 560, 400, 640), editable = true),
+                UiNode(id = 5, text = "123", viewId = "com.example.checkout:id/spinner_qty", bounds = UiRect(100, 680, 300, 760), editable = true),
+            ),
+        )
+
+        val redacted = redactor.redact(snapshot, paddingPx = 8)
+        assertEquals(PiiRedactor.MASK_CVV, redacted.snapshot.nodes[0].text)
+        assertEquals(PiiRedactor.MASK_OTP, redacted.snapshot.nodes[1].text)
+        assertEquals(PiiRedactor.MASK_OTP, redacted.snapshot.nodes[2].text)
+        assertEquals(PiiRedactor.MASK_OTP, redacted.snapshot.nodes[3].text)
+        assertEquals("123", redacted.snapshot.nodes[4].text)
+
+        assertEquals(4, redacted.redactionRects.size)
+        assertEquals(UiRect(92, 192, 308, 288), redacted.redactionRects[0])
+    }
+
+    @Test
+    fun clickableCardNeverLeaksPasswordChildIntoMergedTextAndFindNestedInteractiveGuardsCyclesAndVisibility() {
+        val cyclicChildren = mutableListOf<RawUiNode>()
+        val cyclicWrapper = RawUiNode(
+            identityHash = 500L,
+            className = "android.widget.LinearLayout",
+            bounds = UiRect(60, 220, 900, 360),
+            children = cyclicChildren,
+        )
+        cyclicChildren.add(cyclicWrapper) // True graph cycle inside clickable card wrapper!
+
+        val hiddenWrapper = RawUiNode(
+            identityHash = 501L,
+            className = "android.widget.FrameLayout",
+            bounds = UiRect(60, 360, 900, 440),
+            visibleToUser = false,
+            children = listOf(
+                RawUiNode(
+                    identityHash = 502L,
+                    text = "Hidden Action",
+                    bounds = UiRect(80, 370, 400, 430),
+                    clickable = true,
+                    visibleToUser = true,
+                ),
+            ),
+        )
+
+        val sensitiveWrapper = RawUiNode(
+            identityHash = 503L,
+            className = "android.widget.LinearLayout",
+            bounds = UiRect(60, 440, 900, 500),
+            children = listOf(
+                RawUiNode(
+                    identityHash = 504L,
+                    text = "NestedSecretToken99",
+                    bounds = UiRect(80, 450, 600, 495),
+                    isSensitive = true,
+                ),
+            ),
+        )
+
+        val card = RawUiNode(
+            identityHash = 499L,
+            className = "androidx.cardview.widget.CardView",
+            viewId = "com.example:id/account_card",
+            bounds = UiRect(40, 200, 1040, 560),
+            clickable = true,
+            children = listOf(
+                RawUiNode(identityHash = 505L, text = "Primary Account", bounds = UiRect(60, 210, 600, 260)),
+                RawUiNode(identityHash = 506L, text = "TopSecretPass42", bounds = UiRect(60, 270, 600, 320), isPassword = true),
+                cyclicWrapper,
+                hiddenWrapper,
+                sensitiveWrapper,
+            ),
+        )
+
+        val resolved = resolver.resolve(
+            listOf(
+                RawWindowSnapshot(
+                    windowId = 1,
+                    packageName = "com.example.account",
+                    layer = 1,
+                    isActive = true,
+                    root = card,
+                ),
+            ),
+        )
+        val result = guard.traverse(resolved, screenWidth = 1080, screenHeight = 2400)
+
+        val mergedCard = result.nodes.first { it.viewId == "com.example:id/account_card" }
+        assertTrue(mergedCard.text.contains("Primary Account"))
+        assertFalse("Password child text must NEVER leak into card mergedText", mergedCard.text.contains("TopSecretPass42"))
+        assertFalse("Sensitive child text must NEVER leak into card mergedText", mergedCard.text.contains("NestedSecretToken99"))
+
+        // Sensitive/password children are preserved separately with their security flags intact.
+        assertTrue(result.nodes.any { it.isPassword && it.text == "TopSecretPass42" })
+        assertTrue(result.nodes.any { it.isSensitive && it.text == "NestedSecretToken99" })
+        // Invisible wrapper's nested interactive child must NOT be emitted.
+        assertFalse(result.nodes.any { it.text == "Hidden Action" })
+    }
+
+    @Test
+    fun traversalGuardHandlesZeroAndNegativeViewportDimensionsWithoutCrashing() {
+        assertEquals(null, AccessibilityTraversalGuard.clipToViewport(UiRect(10, 10, 100, 100), -1080, 2400))
+        assertEquals(null, AccessibilityTraversalGuard.clipToViewport(UiRect(10, 10, 100, 100), 1080, 0))
+        assertEquals(0 to 0, AccessibilityTraversalGuard.fromNormalizedPoint(500, 500, -1080, 2400))
+        assertEquals(0 to 0, AccessibilityTraversalGuard.fromNormalizedPoint(500, 500, 1080, -1))
+        assertEquals(0 to 0, AccessibilityTraversalGuard.fromNormalizedPoint(500, 500, 0, 0))
+    }
+
+    @Test
+    fun bankingAppMatcherAvoidsPurchaseFalsePositiveOnChaseAndDetectsCitiMobile() {
+        assertFalse(BankingAppMatcher.isSecurePackage("com.example.purchase"))
+        assertFalse(BankingAppMatcher.isSecurePackage("com.shop.inapppurchase"))
+        assertFalse(BankingAppMatcher.isSecurePackage("com.app.citizen"))
+        assertEquals(AppSecurityCategory.NONE, BankingAppMatcher.classify("com.example.purchase"))
+
+        assertTrue(BankingAppMatcher.isSecurePackage("com.citi.citimobile"))
+        assertTrue(BankingAppMatcher.isSecurePackage("com.citigroup.citi"))
+        assertTrue(BankingAppMatcher.isSecurePackage("com.chase.sig.android"))
+        assertTrue(BankingAppMatcher.isSecurePackage("com.chasebank.app"))
+        assertEquals(AppSecurityCategory.BANKING, BankingAppMatcher.classify("com.citi.citimobile"))
+    }
 }

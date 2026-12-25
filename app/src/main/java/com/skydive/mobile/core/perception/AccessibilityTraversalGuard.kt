@@ -69,20 +69,25 @@ class AccessibilityTraversalGuard(
                 droppedMaxDepth++
                 return
             }
+            if (!node.visibleToUser) return
+            if (node.isPassword || node.isSensitive) {
+                // Never copy password/sensitive child text into parent card's mergedText;
+                // leave for normal DFS emission so isPassword/isSensitive flags remain intact.
+                return
+            }
             if (!visitedIds.add(node.identityHash)) {
                 droppedCycles++
                 return
             }
             visitedNodes++
-            if (!node.visibleToUser) return
 
             val primary = node.text.trim().ifBlank { node.contentDesc.trim() }
             if (primary.isNotBlank() && primary !in out) {
                 out.add(primary)
             }
             for (child in node.children) {
-                if (isInteractiveRaw(child)) {
-                    // Leave independent interactive children for normal traversal!
+                if (isInteractiveRaw(child) || child.isPassword || child.isSensitive) {
+                    // Leave independent interactive or sensitive children for normal traversal!
                     continue
                 }
                 mergedCardChildren++
@@ -122,6 +127,8 @@ class AccessibilityTraversalGuard(
             val isClickableCard = node.clickable &&
                 !node.editable &&
                 !node.scrollable &&
+                !node.isPassword &&
+                !node.isSensitive &&
                 node.children.isNotEmpty()
 
             var mergedText = node.text.trim()
@@ -134,13 +141,13 @@ class AccessibilityTraversalGuard(
                 if (descTrim.isNotBlank() && descTrim !in collected) collected.add(descTrim)
 
                 for (child in node.children) {
-                    if (isInteractiveRaw(child)) {
+                    if (isInteractiveRaw(child) || child.isPassword || child.isSensitive) {
                         interactiveChildrenToVisit.add(child)
                     } else {
                         mergedCardChildren++
                         collectStaticLabels(child, depth + 1, collected)
-                        // Still collect any deeply nested interactive child inside non-interactive wrappers.
-                        findNestedInteractive(child, depth + 1, interactiveChildrenToVisit)
+                        // Still collect any deeply nested interactive or sensitive child inside non-interactive wrappers.
+                        findNestedInteractive(child, depth + 1, interactiveChildrenToVisit, HashSet())
                     }
                 }
                 if (collected.isNotEmpty()) {
@@ -429,13 +436,17 @@ class AccessibilityTraversalGuard(
         node: RawUiNode,
         depth: Int,
         out: MutableList<RawUiNode>,
+        visited: MutableSet<Long>,
     ) {
         if (depth > maxDepth) return
+        if (!node.visibleToUser) return
+        if (!visited.add(node.identityHash)) return
         for (child in node.children) {
-            if (isInteractiveRaw(child)) {
+            if (!child.visibleToUser) continue
+            if (isInteractiveRaw(child) || child.isPassword || child.isSensitive) {
                 out.add(child)
             } else {
-                findNestedInteractive(child, depth + 1, out)
+                findNestedInteractive(child, depth + 1, out, visited)
             }
         }
     }
@@ -461,6 +472,7 @@ class AccessibilityTraversalGuard(
          * Clips [rect] to `[0..screenWidth] x [0..screenHeight]`, returning `null` if zero-area or off-screen.
          */
         fun clipToViewport(rect: UiRect, screenWidth: Int, screenHeight: Int): UiRect? {
+            if (screenWidth <= 0 || screenHeight <= 0) return null
             if (rect.width <= 0 || rect.height <= 0) return null
             if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= screenWidth || rect.top >= screenHeight) {
                 return null
@@ -495,12 +507,11 @@ class AccessibilityTraversalGuard(
         }
 
         fun fromNormalizedPoint(nx: Int, ny: Int, screenWidth: Int, screenHeight: Int): Pair<Int, Int> {
-            val safeW = screenWidth.coerceAtLeast(1).toDouble()
-            val safeH = screenHeight.coerceAtLeast(1).toDouble()
-            val px = ((nx.coerceIn(0, NORMALIZED_MAX) / NORMALIZED_MAX.toDouble()) * safeW)
+            if (screenWidth <= 0 || screenHeight <= 0) return 0 to 0
+            val px = ((nx.coerceIn(0, NORMALIZED_MAX) / NORMALIZED_MAX.toDouble()) * screenWidth.toDouble())
                 .roundToInt()
                 .coerceIn(0, screenWidth)
-            val py = ((ny.coerceIn(0, NORMALIZED_MAX) / NORMALIZED_MAX.toDouble()) * safeH)
+            val py = ((ny.coerceIn(0, NORMALIZED_MAX) / NORMALIZED_MAX.toDouble()) * screenHeight.toDouble())
                 .roundToInt()
                 .coerceIn(0, screenHeight)
             return px to py

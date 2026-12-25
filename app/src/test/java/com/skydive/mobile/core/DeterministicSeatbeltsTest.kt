@@ -1,9 +1,12 @@
 package com.skydive.mobile.core
 
 import com.skydive.mobile.core.model.ScreenSnapshot
+import com.skydive.mobile.core.model.UiAction
 import com.skydive.mobile.core.model.UiNode
 import com.skydive.mobile.core.model.UiRect
 import com.skydive.mobile.core.state.AppCatalogEntry
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 import com.skydive.mobile.core.state.BatchAbortReason
 import com.skydive.mobile.core.state.FailureStreakBreaker
 import com.skydive.mobile.core.state.IdempotencyDecision
@@ -319,5 +322,111 @@ class DeterministicSeatbeltsTest {
         assertEquals(setOf(7), pool.retainLatestImageIndices(listOf(1, 3, 5, 7), maxRetainedImages = 1))
         assertEquals(setOf(5, 7), pool.retainLatestImageIndices(listOf(1, 3, 5, 7), maxRetainedImages = 2))
         assertTrue(pool.retainLatestImageIndices(emptyList(), maxRetainedImages = 1).isEmpty())
+    }
+
+    @Test
+    fun targetResolverHonorsNodeIdAndPreservesPopupZOrderOverLowerLayerNodes() {
+        val resolver = TargetResolver()
+        // Popup button at layer 3 contains norm (500, 500) with center at (583, 500);
+        // Background button at layer 1 ALSO contains norm (500, 500) with center right at (500, 500)!
+        val popupBtn = UiNode(
+            id = 42,
+            text = "Popup Confirm",
+            bounds = UiRect(450, 1100, 810, 1300), // norm approx (416, 458, 749, 541), center (582, 499)
+            clickable = true,
+            windowLayer = 3,
+            uid = "u_popup_confirm",
+        )
+        val bgBtn = UiNode(
+            id = 7,
+            text = "Background Action",
+            bounds = UiRect(480, 1140, 600, 1260), // norm approx (444, 475, 555, 524), center (499, 499)
+            clickable = true,
+            windowLayer = 1,
+            uid = "u_bg_action",
+        )
+        val farBgBtn = UiNode(
+            id = 9,
+            text = "Bottom Bar",
+            bounds = UiRect(100, 2100, 400, 2300), // norm approx (92, 874, 370, 957)
+            clickable = true,
+            windowLayer = 1,
+            uid = "u_bottom_bar",
+        )
+        val snapshot = snap(
+            packageName = "com.example.shop",
+            nodes = listOf(bgBtn, popupBtn, farBgBtn),
+        )
+
+        // 1. TargetSpec.nodeId must be honored directly.
+        val byNodeId = resolver.resolve(snapshot, TargetSpec(nodeId = 42))
+        assertNotNull(byNodeId)
+        assertEquals(TargetMatchStrategy.NODE_ID, byNodeId!!.strategy)
+        assertEquals(42, byNodeId.node.id)
+
+        // 2. When tapping inside overlapping popup & background buttons, higher-layer popup MUST win
+        // even though the lower-layer background button's center is closer to (500, 500).
+        val overlappingHit = resolver.resolve(snapshot, TargetSpec(normX = 500, normY = 500))
+        assertNotNull(overlappingHit)
+        assertEquals(TargetMatchStrategy.NEAREST_INTERACTIVE, overlappingHit!!.strategy)
+        assertEquals("u_popup_confirm", overlappingHit.node.uid)
+
+        // 3. When tapping directly on a far-away lower-layer button (>20 norm units closer than popup),
+        // the lower-layer button should win cleanly.
+        val farHit = resolver.resolve(snapshot, TargetSpec(normX = 200, normY = 910))
+        assertNotNull(farHit)
+        assertEquals("u_bottom_bar", farHit!!.node.uid)
+    }
+
+    @Test
+    fun idempotencyLockHandlesBackwardClockJumpMultilingualVerbsAndConcurrentAccess() {
+        // 1. Backward clock jump (elapsed < 0) must be treated as expired, never deadlocking the lock.
+        var now = 20_000L
+        val lock = MutatingActionIdempotencyLock(cooldownMs = 5_000L, clockMs = { now })
+        lock.recordAccepted("com.example.docs", "u_del", "tap:delete", "digest_1", MutatingCategory.DELETE)
+        now = 10_000L // Clock jumped backward by 10 seconds!
+        assertEquals(
+            IdempotencyDecision.Allow,
+            lock.checkExecution("com.example.docs", "u_del", "tap:delete", "digest_1"),
+        )
+
+        // 2. Multilingual & Yen mutating verb classification.
+        assertEquals(MutatingCategory.PAYMENT, MutatingActionIdempotencyLock.classifyMutatingAction(UiAction.Tap(0, 0, label = "¥1200")))
+        assertEquals(MutatingCategory.PAYMENT, MutatingActionIdempotencyLock.classifyMutatingAction(UiAction.Tap(0, 0, label = "भुगतान करें")))
+        assertEquals(MutatingCategory.DELETE, MutatingActionIdempotencyLock.classifyMutatingAction(UiAction.Tap(0, 0, label = "हटाएं")))
+        assertEquals(MutatingCategory.SEND, MutatingActionIdempotencyLock.classifyMutatingAction(UiAction.Tap(0, 0, label = "भेजें")))
+        assertEquals(MutatingCategory.PAYMENT, MutatingActionIdempotencyLock.classifyMutatingAction(UiAction.Tap(0, 0, label = "Pagar")))
+        assertEquals(MutatingCategory.DELETE, MutatingActionIdempotencyLock.classifyMutatingAction(UiAction.Tap(0, 0, label = "Eliminar")))
+        assertEquals(MutatingCategory.PAYMENT, MutatingActionIdempotencyLock.classifyMutatingAction(UiAction.Tap(0, 0, label = "Payer")))
+        assertEquals(MutatingCategory.DELETE, MutatingActionIdempotencyLock.classifyMutatingAction(UiAction.Tap(0, 0, label = "Supprimer")))
+        assertEquals(MutatingCategory.PAYMENT, MutatingActionIdempotencyLock.classifyMutatingAction(UiAction.Tap(0, 0, label = "Bezahlen")))
+        assertEquals(MutatingCategory.DELETE, MutatingActionIdempotencyLock.classifyMutatingAction(UiAction.Tap(0, 0, label = "Löschen")))
+
+        // 3. Thread-safety smoke check across MutatingActionIdempotencyLock, FailureStreakBreaker, and InfoPool.
+        val defaultClockLock = MutatingActionIdempotencyLock(cooldownMs = 5_000L)
+        val breaker = FailureStreakBreaker()
+        val pool = InfoPool()
+        pool.startTask("Concurrent verification", listOf("Step 1", "Step 2"))
+
+        val executor = Executors.newFixedThreadPool(4)
+        try {
+            val tasks = (0 until 4).map { t ->
+                Callable {
+                    repeat(50) { i ->
+                        defaultClockLock.recordAccepted("pkg", "u_$t", "tap", "d_$i", MutatingCategory.DELETE)
+                        defaultClockLock.checkExecution("pkg", "u_$t", "tap", "d_$i")
+                        breaker.recordOutcome("tap", "err_$i", succeeded = (i % 5 == 0))
+                        pool.recordStep(i, "action_$t", "ok", "pkg")
+                        pool.addNote("note_${t}_$i")
+                        pool.toPromptBlock()
+                    }
+                    true
+                }
+            }
+            val results = executor.invokeAll(tasks).map { it.get() }
+            assertTrue(results.all { it })
+        } finally {
+            executor.shutdownNow()
+        }
     }
 }

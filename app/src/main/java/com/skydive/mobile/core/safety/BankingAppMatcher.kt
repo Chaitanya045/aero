@@ -90,15 +90,16 @@ object BankingAppMatcher {
     }
 
     /**
-     * Matches either a dot/underscore/hyphen-delimited segment or a compound token when >= 4 chars,
-     * avoiding accidental hits on short tokens like `sbi` or `wise` inside unrelated words
-     * (e.g., `com.app.otherwise` must NOT match `wise`, `com.app.isbill` must NOT match `sbi`).
+     * Matches either a dot/underscore/hyphen-delimited segment or a long brand compound token (`>= 7` chars),
+     * avoiding accidental hits on short dictionary words like `chase`, `citi`, `sbi`, or `wise` inside unrelated
+     * words (e.g., `com.example.purchase` must NOT match `chase`, `com.app.otherwise` must NOT match `wise`,
+     * `com.app.citizen` must NOT match `citi`, `com.app.isbill` must NOT match `sbi`).
      */
     private fun matchesToken(pkgLower: String, token: String): Boolean {
         val segments = pkgLower.split('.', '_', '-')
         if (segments.any { it == token }) return true
-        if (token.length >= 5 && pkgLower.contains(token)) return true
-        // Also allow prefix/suffix matches for common bank package conventions like `hdfcbank`, `sbicard`, `icicibank`, `axisbank`, `kotakbank`.
+        if (token.length >= 7 && pkgLower.contains(token)) return true
+        // Also allow prefix/suffix matches for common bank package conventions like `hdfcbank`, `sbicard`, `icicibank`, `axisbank`, `kotakbank`, `chasebank`, `citimobile`.
         return segments.any { seg ->
             seg.startsWith(token) && (seg.length == token.length || BANKING_SUFFIXES.any { seg.endsWith(it) })
         }
@@ -211,7 +212,9 @@ object BankingAppMatcher {
         "starling",
         "n26",
         "dbs",
+        "citi",
         "citibank",
+        "citimobile",
         "wellsfargo",
         "capitalone",
         "amex",
