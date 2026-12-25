@@ -1,5 +1,6 @@
 package com.skydive.mobile.core.model
 
+import com.skydive.mobile.core.perception.AccessibilityTraversalGuard
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -17,11 +18,19 @@ data class UiNode(
     val checked: Boolean = false,
     val isPassword: Boolean = false,
     val isSensitive: Boolean = false,
+    val enabled: Boolean = true,
+    val focused: Boolean = false,
+    val hint: String = "",
+    val stateDesc: String = "",
+    val windowLayer: Int = 0,
+    val windowType: String = "APPLICATION",
+    val uid: String = "",
 ) {
     val displayLabel: String
         get() = when {
             text.isNotBlank() -> text.trim()
             contentDesc.isNotBlank() -> contentDesc.trim()
+            hint.isNotBlank() -> hint.trim()
             viewId.isNotBlank() -> viewId.substringAfterLast('/')
             else -> className.substringAfterLast('.')
         }
@@ -84,4 +93,17 @@ data class ScreenSnapshot(
             append('\n')
         }
     }
+
+    /**
+     * Priority-budgeted tree prompt (72 interactive + 24 semantic context) using unified
+     * `0..999` normalized coordinates via [AccessibilityTraversalGuard].
+     */
+    fun toPriorityTreePrompt(
+        maxInteractive: Int = AccessibilityTraversalGuard.DEFAULT_MAX_INTERACTIVE,
+        maxContext: Int = AccessibilityTraversalGuard.DEFAULT_MAX_CONTEXT,
+    ): String = AccessibilityTraversalGuard().formatPriorityTreePrompt(
+        snapshot = this,
+        maxInteractive = maxInteractive,
+        maxContext = maxContext,
+    )
 }
