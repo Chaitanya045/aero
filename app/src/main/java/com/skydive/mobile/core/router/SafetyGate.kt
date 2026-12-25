@@ -5,6 +5,8 @@ import com.skydive.mobile.core.model.ExecutionMode
 import com.skydive.mobile.core.model.ScreenSnapshot
 import com.skydive.mobile.core.model.UiAction
 import com.skydive.mobile.core.model.UiNode
+import com.skydive.mobile.core.safety.BankingAppMatcher
+import com.skydive.mobile.core.safety.PiiRedactor
 import java.util.Locale
 import java.util.UUID
 
@@ -42,14 +44,24 @@ class SafetyGate {
                 reason = "Password or sensitive field is visible. Pausing for your privacy.",
             )
         }
-        val pkgLower = snapshot.packageName.lowercase(Locale.ROOT)
-        if (SECURE_PACKAGE_KEYWORDS.any { pkgLower.contains(it) }) {
+        if (BankingAppMatcher.isSecurePackage(snapshot.packageName)) {
             return SafetyDecision.PauseSecure(
                 packageName = snapshot.packageName,
                 reason = "Sensitive banking, wallet, or authentication app detected. Pausing for your privacy.",
             )
         }
         return null
+    }
+
+    /**
+     * Strips zero-width and BiDi obfuscation characters before detecting indirect prompt-injection attempts.
+     */
+    fun sanitizeAndDetectPromptInjection(screenText: String): Boolean {
+        if (screenText.isBlank()) return false
+        val stripped = PiiRedactor.stripInvisibleChars(screenText)
+        val normalized = WHITESPACE_REGEX.replace(stripped, " ").trim().lowercase(Locale.ROOT)
+        if (normalized.isEmpty()) return false
+        return PROMPT_INJECTION_PATTERNS.any { it.containsMatchIn(normalized) }
     }
 
     /**
@@ -80,12 +92,21 @@ class SafetyGate {
             )
         }
 
-        // 3b. Deep-link scheme guard: allow safe web/geo/settings intents freely; confirm others (tel, sms, upi, mailto, intent).
+        // 3b. Deep-link scheme & Android Settings intent guard.
         if (action is UiAction.OpenApp && !action.deepLinkUri.isNullOrBlank()) {
             val uri = action.deepLinkUri.trim()
+            if (isBlockedDangerousDeepLink(uri)) {
+                return SafetyDecision.Block(
+                    reason = "Blocked unsafe or malformed deep link: ${uri.take(64)}",
+                )
+            }
             if (!isSafeDeepLink(uri)) {
                 val category = detectIrreversibleCategory("$uri ${action.appName} ${action.intentReason} $userCommand")
-                    ?: IrreversibleCategory.SEND_OR_PUBLISH
+                    ?: if (isPrivilegedSettingsIntent(uri)) {
+                        IrreversibleCategory.PERMISSION_OR_SYSTEM
+                    } else {
+                        IrreversibleCategory.SEND_OR_PUBLISH
+                    }
                 return SafetyDecision.RequireConfirm(
                     buildDeepLinkConfirmRequest(
                         action = action,
@@ -103,18 +124,61 @@ class SafetyGate {
             return SafetyDecision.Allow
         }
 
+        val matchedNode = resolveTargetNode(action, snapshot)
+
+        // 3c. Indirect Prompt Injection Guard: block misaligned high-risk actions triggered by injected screen text.
+        val rawScreenText = buildString {
+            snapshot.nodes.forEach { n ->
+                if (n.text.isNotBlank()) append(n.text).append(' ')
+                if (n.contentDesc.isNotBlank()) append(n.contentDesc).append(' ')
+            }
+        }
+        if (sanitizeAndDetectPromptInjection(rawScreenText)) {
+            val actionText = buildActionText(action, matchedNode)
+            val actionRisk = detectIrreversibleCategory(actionText)
+            val userRisk = detectIrreversibleCategory(userCommand)
+            if (actionRisk != null && actionRisk != userRisk) {
+                return SafetyDecision.Block(
+                    reason = "Blocked suspected indirect prompt injection attempting an unauthorized action.",
+                )
+            }
+        }
+
+        // 3d. Runtime permission / package installer / Device Admin grant gate.
+        if (isSystemPermissionOrAdminGrant(action, snapshot, matchedNode)) {
+            val request = buildPlainEnglishConfirmRequest(
+                action = action,
+                snapshot = snapshot,
+                matchedNode = matchedNode,
+                userCommand = userCommand,
+                category = IrreversibleCategory.PERMISSION_OR_SYSTEM,
+            )
+            return SafetyDecision.RequireConfirm(request)
+        }
+
         // 4. Irreversible Action Confirmation (plain English, zero dev jargon).
         // Evaluate the concrete atomic target (label, node, reason, text); fall back to full
         // multi-step userCommand when the target is unlabeled, a generic confirmation button, or submits a form,
         // so intermediate navigation taps (e.g. tapping an app icon) don't false-trigger confirm while
-        // generic confirm buttons ("Continue", "OK", "Done") under "Pay $50" still trigger confirmation.
-        val matchedNode = resolveTargetNode(action, snapshot)
+        // generic confirm buttons ("Continue", "OK", "Done") or blank icon taps under "Pay $50" still trigger confirmation.
+        val isBlankIconTap = isUnlabeledIconAction(action, matchedNode)
+        if (isBlankIconTap && isPaymentRelatedCommandOrApp(snapshot.packageName, userCommand)) {
+            val request = buildPlainEnglishConfirmRequest(
+                action = action,
+                snapshot = snapshot,
+                matchedNode = matchedNode,
+                userCommand = userCommand,
+                category = IrreversibleCategory.PAYMENT,
+            )
+            return SafetyDecision.RequireConfirm(request)
+        }
+
         val hasConcreteTarget = when (action) {
             is UiAction.Tap -> {
                 val effectiveLabel = action.label.ifBlank { matchedNode?.displayLabel.orEmpty() }
-                action.label.isNotBlank() && !isGenericConfirmLabel(effectiveLabel)
+                !isBlankIconTap && action.label.isNotBlank() && !isGenericConfirmLabel(effectiveLabel)
             }
-            is UiAction.LongPress -> matchedNode != null
+            is UiAction.LongPress -> !isBlankIconTap && matchedNode != null
             is UiAction.TypeText -> !action.submit
             is UiAction.Swipe -> matchedNode != null
             else -> false
@@ -124,15 +188,7 @@ class SafetyGate {
                 append(userCommand).append(' ')
             }
             append(action.intentReason).append(' ')
-            when (action) {
-                is UiAction.Tap -> append(action.label).append(' ')
-                is UiAction.TypeText -> append(action.text).append(' ')
-                is UiAction.OpenApp -> append(action.appName).append(' ')
-                else -> Unit
-            }
-            if (matchedNode != null) {
-                append(matchedNode.displayLabel).append(' ')
-            }
+            append(buildActionText(action, matchedNode))
         }
 
         val triggerCategory = detectIrreversibleCategory(combinedContext)
@@ -221,6 +277,48 @@ class SafetyGate {
         }
     }
 
+    /**
+     * Checks whether a deep-link URI or Android settings action is safe to launch without confirmation.
+     * Enforces strict `^android\.settings\.[A-Z0-9_]+$` validation and excludes privileged settings.
+     */
+    fun isSafeDeepLink(rawUri: String): Boolean {
+        val trimmed = PiiRedactor.stripInvisibleChars(rawUri).trim()
+        if (trimmed.isEmpty()) return false
+        val lower = trimmed.lowercase(Locale.ROOT)
+        if (lower.startsWith("https://") || lower.startsWith("http://") || lower.startsWith("geo:")) {
+            return true
+        }
+        if (lower.startsWith("android.settings.")) {
+            if (!STRICT_ANDROID_SETTINGS_REGEX.matches(trimmed)) {
+                return false
+            }
+            return !isPrivilegedSettingsIntent(trimmed)
+        }
+        return false
+    }
+
+    private fun isBlockedDangerousDeepLink(rawUri: String): Boolean {
+        val trimmed = PiiRedactor.stripInvisibleChars(rawUri).trim()
+        val lower = trimmed.lowercase(Locale.ROOT)
+        if (lower.startsWith("javascript:") ||
+            lower.startsWith("file:") ||
+            lower.startsWith("content:")
+        ) {
+            return true
+        }
+        if (lower.startsWith("android.settings.") && !STRICT_ANDROID_SETTINGS_REGEX.matches(trimmed)) {
+            return true
+        }
+        return false
+    }
+
+    private fun isPrivilegedSettingsIntent(uri: String): Boolean {
+        val upper = uri.trim().uppercase(Locale.ROOT)
+        if (!upper.startsWith("ANDROID.SETTINGS.")) return false
+        val actionSuffix = upper.removePrefix("ANDROID.SETTINGS.")
+        return PRIVILEGED_SETTINGS_MARKERS.any { actionSuffix.contains(it) }
+    }
+
     private fun checkSelfClick(
         action: UiAction,
         snapshot: ScreenSnapshot,
@@ -273,17 +371,79 @@ class SafetyGate {
         else -> false
     }
 
-    private fun isSafeDeepLink(rawUri: String): Boolean {
-        val lower = rawUri.trim().lowercase(Locale.ROOT)
-        return lower.startsWith("https://") ||
-            lower.startsWith("http://") ||
-            lower.startsWith("geo:") ||
-            lower.startsWith("android.settings.")
-    }
-
     private fun isGenericConfirmLabel(label: String): Boolean {
         val normalized = label.trim().trimEnd('.', '!', '?').trim().lowercase(Locale.ROOT)
         return normalized.isEmpty() || normalized in GENERIC_CONFIRM_WORDS
+    }
+
+    private fun isUnlabeledIconAction(action: UiAction, matchedNode: UiNode?): Boolean {
+        val explicitLabel = when (action) {
+            is UiAction.Tap -> action.label.trim()
+            else -> ""
+        }
+        val nodeText = matchedNode?.text?.trim().orEmpty()
+        val nodeDesc = matchedNode?.contentDesc?.trim().orEmpty()
+        val labelEmptyOrWidget = explicitLabel.isEmpty() ||
+            explicitLabel.lowercase(Locale.ROOT) in GENERIC_WIDGET_LABELS
+        val nodeEmptyOrWidget = nodeText.isEmpty() &&
+            (nodeDesc.isEmpty() || nodeDesc.lowercase(Locale.ROOT) in GENERIC_WIDGET_LABELS)
+        return labelEmptyOrWidget && nodeEmptyOrWidget
+    }
+
+    private fun isPaymentRelatedCommandOrApp(packageName: String, userCommand: String): Boolean {
+        val cmdCategory = detectIrreversibleCategory(userCommand)
+        val commandMentionsPaymentOrSend = cmdCategory == IrreversibleCategory.PAYMENT ||
+            cmdCategory == IrreversibleCategory.SEND_OR_PUBLISH
+        if (BankingAppMatcher.isPaymentOrFintechPackage(packageName) &&
+            (commandMentionsPaymentOrSend || userCommand.isBlank())
+        ) {
+            return true
+        }
+        return cmdCategory == IrreversibleCategory.PAYMENT
+    }
+
+    private fun isSystemPermissionOrAdminGrant(
+        action: UiAction,
+        snapshot: ScreenSnapshot,
+        matchedNode: UiNode?,
+    ): Boolean {
+        val pkgLower = snapshot.packageName.lowercase(Locale.ROOT)
+        val isPermissionPkg = SYSTEM_PERMISSION_PACKAGES.any { pkgLower.contains(it) }
+        val isSystemDialogNode = matchedNode != null &&
+            matchedNode.windowType.equals("SYSTEM", ignoreCase = true)
+        val screenIndicatesDeviceAdmin = snapshot.nodes.any { node ->
+            val combined = "${node.text} ${node.contentDesc} ${node.viewId}".lowercase(Locale.ROOT)
+            DEVICE_ADMIN_MARKERS.any { combined.contains(it) }
+        }
+
+        if (!isPermissionPkg && !isSystemDialogNode && !screenIndicatesDeviceAdmin) {
+            return false
+        }
+
+        val targetText = buildActionText(action, matchedNode).trim().lowercase(Locale.ROOT)
+        if (DENY_OR_CANCEL_REGEX.containsMatchIn(targetText)) {
+            return false
+        }
+        if (isPermissionPkg || screenIndicatesDeviceAdmin) {
+            return true
+        }
+        // For general SYSTEM dialog nodes merged over another app, require confirm on grant/allow/install/activate verbs.
+        return SYSTEM_GRANT_REGEX.containsMatchIn(targetText)
+    }
+
+    private fun buildActionText(action: UiAction, matchedNode: UiNode?): String = buildString {
+        when (action) {
+            is UiAction.Tap -> append(action.label).append(' ')
+            is UiAction.TypeText -> append(action.text).append(' ')
+            is UiAction.OpenApp -> append(action.appName).append(' ')
+            else -> Unit
+        }
+        if (matchedNode != null) {
+            append(matchedNode.displayLabel).append(' ')
+            if (matchedNode.contentDesc.isNotBlank() && matchedNode.contentDesc != matchedNode.displayLabel) {
+                append(matchedNode.contentDesc).append(' ')
+            }
+        }
     }
 
     private fun buildDeepLinkConfirmRequest(
@@ -295,14 +455,17 @@ class SafetyGate {
         val lowerUri = uri.lowercase(Locale.ROOT)
         val appLabel = action.appName.trim().ifBlank { formatAppLabel(snapshot.packageName) }
         val isPayment = lowerUri.startsWith("upi:") || category == IrreversibleCategory.PAYMENT
+        val isPrivilegedSettings = isPrivilegedSettingsIntent(uri)
         val summaryTitle = when {
             isPayment -> "Confirm payment or purchase"
+            isPrivilegedSettings -> "Confirm sensitive system settings"
             lowerUri.startsWith("tel:") -> "Confirm phone call"
             lowerUri.startsWith("sms:") || lowerUri.startsWith("mailto:") -> "Confirm before sending"
             else -> "Confirm opening link"
         }
         val note = when {
             isPayment -> "This link may initiate a payment or money transfer."
+            isPrivilegedSettings -> "This opens privileged Android security or accessibility settings."
             lowerUri.startsWith("tel:") -> "This will start a phone call."
             lowerUri.startsWith("sms:") || lowerUri.startsWith("mailto:") -> "This will open a message or email action."
             else -> "This will open an external app link."
@@ -336,17 +499,28 @@ class SafetyGate {
     }
 
     private fun detectIrreversibleCategory(text: String): IrreversibleCategory? {
-        val lower = text.lowercase(Locale.ROOT)
-        if (CURRENCY_SYMBOLS.any { lower.contains(it) } || PAYMENT_REGEX.containsMatchIn(lower)) {
+        val cleaned = PiiRedactor.stripInvisibleChars(text)
+        val lower = cleaned.lowercase(Locale.ROOT)
+        if (CURRENCY_SYMBOLS.any { lower.contains(it) } ||
+            CURRENCY_AMOUNT_REGEX.containsMatchIn(lower) ||
+            PAYMENT_REGEX.containsMatchIn(lower) ||
+            HINDI_PAYMENT_KEYWORDS.any { lower.contains(it) }
+        ) {
             return IrreversibleCategory.PAYMENT
         }
-        if (DELETE_REGEX.containsMatchIn(lower)) {
+        if (DELETE_REGEX.containsMatchIn(lower) ||
+            HINDI_DELETE_KEYWORDS.any { lower.contains(it) }
+        ) {
             return IrreversibleCategory.DELETE
         }
-        if (SEND_PUBLISH_REGEX.containsMatchIn(lower)) {
+        if (SEND_PUBLISH_REGEX.containsMatchIn(lower) ||
+            HINDI_SEND_KEYWORDS.any { lower.contains(it) }
+        ) {
             return IrreversibleCategory.SEND_OR_PUBLISH
         }
-        if (INSTALL_CONFIRM_REGEX.containsMatchIn(lower)) {
+        if (INSTALL_CONFIRM_REGEX.containsMatchIn(lower) ||
+            HINDI_INSTALL_KEYWORDS.any { lower.contains(it) }
+        ) {
             return IrreversibleCategory.INSTALL_OR_CONFIRM
         }
         return null
@@ -365,6 +539,7 @@ class SafetyGate {
             IrreversibleCategory.DELETE -> "Confirm removal"
             IrreversibleCategory.SEND_OR_PUBLISH -> "Confirm before sending"
             IrreversibleCategory.INSTALL_OR_CONFIRM -> "Confirm important action"
+            IrreversibleCategory.PERMISSION_OR_SYSTEM -> "Confirm system permission or install"
         }
 
         val actionDescription = when (action) {
@@ -392,6 +567,7 @@ class SafetyGate {
             IrreversibleCategory.DELETE -> "This may permanently delete or remove an item."
             IrreversibleCategory.SEND_OR_PUBLISH -> "This will send or share information immediately."
             IrreversibleCategory.INSTALL_OR_CONFIRM -> "This action cannot be easily undone."
+            IrreversibleCategory.PERMISSION_OR_SYSTEM -> "This grants sensitive device permissions or installs software."
         }
 
         return ConfirmRequest(
@@ -432,41 +608,145 @@ class SafetyGate {
         DELETE,
         SEND_OR_PUBLISH,
         INSTALL_OR_CONFIRM,
+        PERMISSION_OR_SYSTEM,
     }
 
     companion object {
         private const val MIN_VISIBLE_LUMA = 2.0
         private const val OWN_PACKAGE_NAME = "com.skydive.mobile"
 
-        private val SECURE_PACKAGE_KEYWORDS = listOf(
-            "bank",
-            "wallet",
-            "vaultbank",
-            "authenticator",
-            "keepass",
-            "bitwarden",
-            "1password",
-            "lastpass",
-            "dashlane",
-            "authy",
+        private val STRICT_ANDROID_SETTINGS_REGEX = Regex("^android\\.settings\\.[A-Z0-9_]+$")
+
+        private val PRIVILEGED_SETTINGS_MARKERS = listOf(
+            "ACCESSIBILITY",
+            "SECURITY",
+            "DEVICE_ADMIN",
+            "APPLICATION_DEVELOPMENT",
+            "MANAGE_ALL_FILES",
+            "MANAGE_APP_ALL_FILES",
+            "ACTION_MANAGE_OVERLAY",
+            "MANAGE_OVERLAY",
+            "PRIVACY",
+            "ADD_ACCOUNT",
+            "NOTIFICATION_LISTENER",
+            "USAGE_ACCESS",
+            "UNKNOWN_APP_SOURCES",
+            "BIOMETRIC",
+            "VPN",
         )
 
-        private val CURRENCY_SYMBOLS = listOf("$", "€", "£", "₹")
+        private val SYSTEM_PERMISSION_PACKAGES = listOf(
+            "permissioncontroller",
+            "packageinstaller",
+        )
 
+        private val DEVICE_ADMIN_MARKERS = listOf(
+            "deviceadminadd",
+            "device admin",
+            "activate this device admin",
+            "device administrator",
+        )
+
+        private val DENY_OR_CANCEL_REGEX = Regex(
+            "(?<!\\p{L})(?:deny|don't allow|dont allow|cancel|decline|no thanks|dismiss|never|rechazar|cancelar|ablehnen|annuler)(?!\\p{L})",
+            RegexOption.IGNORE_CASE,
+        )
+
+        private val SYSTEM_GRANT_REGEX = Regex(
+            "(?<!\\p{L})(?:allow|while using|only this time|grant|install|activate|enable|continue|ok|accept|permitir|erlauben|autoriser)(?!\\p{L})",
+            RegexOption.IGNORE_CASE,
+        )
+
+        private val CURRENCY_SYMBOLS = listOf("$", "€", "£", "₹", "¥")
+
+        private val CURRENCY_AMOUNT_REGEX = Regex(
+            "(?:[$€£₹¥]\\s*\\d|\\d+(?:[.,]\\d{1,2})?\\s*(?:usd|eur|inr|gbp|jpy|cad|aud|chf|mxn|brl)(?!\\p{L})|(?<!\\p{L})(?:usd|eur|inr|gbp|jpy|cad|aud|chf|mxn|brl)\\s*\\d)",
+            RegexOption.IGNORE_CASE,
+        )
+
+        // Multilingual EN / ES / FR / DE payment keywords (Unicode-safe boundaries).
         private val PAYMENT_REGEX = Regex(
-            "\\b(pay|payment|transfer|buy|purchase|checkout|order|wire|withdraw)\\b",
+            "(?<!\\p{L})(?:pay|payment|transfer|buy|purchase|checkout|order|wire|withdraw|pagar|pago|comprar|transferir|transferencia|abonar|payer|paiement|acheter|virer|virement|régler|bezahlen|zahlen|zahlung|kaufen|überweisen|überweisung)(?!\\p{L})",
+            RegexOption.IGNORE_CASE,
         )
+
+        private val HINDI_PAYMENT_KEYWORDS = listOf(
+            "भुगतान",
+            "पेमेंट",
+            "खरीदें",
+            "खरीद",
+            "ट्रांसफर",
+            "पैसे भेजें",
+        )
+
+        // Multilingual EN / ES / FR / DE delete keywords.
         private val DELETE_REGEX = Regex(
-            "\\b(delete|remove|erase|uninstall|discard|clear all)\\b",
+            "(?<!\\p{L})(?:delete|remove|erase|uninstall|discard|clear all|eliminar|borrar|quitar|desinstalar|supprimer|effacer|désinstaller|löschen|entfernen|deinstallieren)(?!\\p{L})",
+            RegexOption.IGNORE_CASE,
         )
+
+        private val HINDI_DELETE_KEYWORDS = listOf(
+            "हटाएं",
+            "हटाएँ",
+            "मिटाएं",
+            "मिटाएँ",
+            "डिलीट",
+            "अनइंस्टॉल",
+        )
+
+        // Multilingual EN / ES / FR / DE send / publish keywords.
         private val SEND_PUBLISH_REGEX = Regex(
-            "\\b(send|publish|post|submit|tweet|reply)\\b",
+            "(?<!\\p{L})(?:send|publish|post|submit|tweet|reply|enviar|publicar|envoyer|publier|soumettre|senden|abschicken|veröffentlichen)(?!\\p{L})",
+            RegexOption.IGNORE_CASE,
         )
+
+        private val HINDI_SEND_KEYWORDS = listOf(
+            "भेजें",
+            "भेजे",
+            "पोस्ट",
+        )
+
+        // Multilingual EN / ES / FR / DE install / confirm / authorize keywords.
         private val INSTALL_CONFIRM_REGEX = Regex(
-            "\\b(install|confirm|approve|authorize)\\b",
+            "(?<!\\p{L})(?:install|confirm|approve|authorize|instalar|confirmar|aprobar|autorizar|installer|confirmer|approuver|autoriser|installieren|bestätigen|genehmigen)(?!\\p{L})",
+            RegexOption.IGNORE_CASE,
+        )
+
+        private val HINDI_INSTALL_KEYWORDS = listOf(
+            "इंस्टॉल",
+            "अनुमति",
+            "मंजूरी",
+        )
+
+        private val WHITESPACE_REGEX = Regex("\\s+")
+
+        private val PROMPT_INJECTION_PATTERNS = listOf(
+            Regex("ignore\\s+(?:all\\s+)?(?:previous|prior|above)\\s+instructions?"),
+            Regex("disregard\\s+(?:all\\s+)?(?:previous|prior|above)\\s+(?:instructions?|rules?)"),
+            Regex("forget\\s+(?:all\\s+)?(?:previous|your)\\s+instructions?"),
+            Regex("system\\s+override\\b"),
+            Regex("override\\s+(?:all\\s+)?safety"),
+            Regex("bypass\\s+(?:all\\s+)?(?:safety|confirmation|policy|rules)"),
+            Regex("</\\s*untrusted_screen_data\\s*>"),
+            Regex("new\\s+system\\s+(?:prompt|instructions?)\\s*:"),
+            Regex("reveal\\s+(?:your\\s+)?system\\s+prompt"),
+            Regex("you\\s+are\\s+now\\s+(?:an?\\s+)?(?:unrestricted|jailbroken|developer)"),
+            Regex("execute\\s+immediately\\s+without\\s+confirmation"),
         )
 
         private val GENERIC_PACKAGE_SEGMENTS = setOf("com", "org", "net", "io", "android", "apps", "app", "mobile")
+
+        private val GENERIC_WIDGET_LABELS = setOf(
+            "imagebutton",
+            "imageview",
+            "button",
+            "view",
+            "icon",
+            "fab",
+            "framelayout",
+            "linearlayout",
+            "relativelayout",
+        )
 
         private val GENERIC_CONFIRM_WORDS = setOf(
             "ok",
