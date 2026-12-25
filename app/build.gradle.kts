@@ -23,8 +23,8 @@ android {
         applicationId = "com.skydive.mobile"
         minSdk = 28
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = 4
+        versionName = "0.4.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "OPENCODE_GO_BASE_URL", "\"https://opencode.ai/zen/go/v1\"")
@@ -70,6 +70,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.9.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.0")
     implementation("androidx.biometric:biometric:1.1.0")
+    implementation("androidx.dynamicanimation:dynamicanimation:1.0.0")
 
     implementation(platform("androidx.compose:compose-bom:2025.05.00"))
     implementation("androidx.compose.ui:ui")

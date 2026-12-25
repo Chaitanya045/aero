@@ -27,7 +27,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -36,8 +35,6 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
@@ -48,8 +45,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -57,11 +55,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowInsetsControllerCompat
+import com.skydive.mobile.ui.components.AeroHaptics
 import com.skydive.mobile.ui.components.AeroIcons
 import com.skydive.mobile.ui.components.AeroNeoPopButton
+import com.skydive.mobile.ui.components.AeroStaggeredEntrance
+import com.skydive.mobile.ui.components.AeroToggle
 import com.skydive.mobile.ui.components.NeoPopVariant
 import com.skydive.mobile.ui.theme.AeroColors
-import com.skydive.mobile.ui.theme.AeroRadius
 import com.skydive.mobile.ui.theme.AeroSpace
 import com.skydive.mobile.ui.theme.AeroTheme
 import com.skydive.mobile.ui.theme.AeroType
@@ -184,6 +184,7 @@ private fun TestLabScreen(
     onReset: () -> Unit,
     onSelectFeedItem: (String) -> Unit,
 ) {
+    val view = LocalView.current
     val bgCanvas = if (darkThemeEnabled) AeroColors.BgCanvas else AeroColors.LightBgCanvas
     val surface1 = if (darkThemeEnabled) AeroColors.BgSurface1 else AeroColors.LightSurface1
     val surface2 = if (darkThemeEnabled) AeroColors.BgSurface2 else AeroColors.LightSurface2
@@ -197,7 +198,7 @@ private fun TestLabScreen(
             .fillMaxSize()
             .background(bgCanvas),
     ) {
-        // Sticky Top Bar with status bar scrim
+        // Sticky Top Bar with razor-sharp 0dp Back control
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -212,21 +213,29 @@ private fun TestLabScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text(
-                    text = "AERO Test Lab",
-                    style = AeroType.sectionTitle.copy(fontSize = 18.sp, fontWeight = FontWeight.Bold),
-                    color = textPrimary,
-                )
+                Column {
+                    Text(
+                        text = "DIAGNOSTIC SANDBOX",
+                        style = AeroType.kicker.copy(fontSize = 9.sp),
+                        color = textMuted,
+                    )
+                    Text(
+                        text = "AERO Test Lab",
+                        style = AeroType.sheetTitle.copy(fontSize = 24.sp, lineHeight = 26.sp),
+                        color = textPrimary,
+                    )
+                }
 
-                val backShape = RoundedCornerShape(AeroRadius.RadiusMd)
                 Row(
                     modifier = Modifier
-                        .height(40.dp)
-                        .clip(backShape)
-                        .background(surface2)
-                        .border(1.dp, borderSubtle, backShape)
+                        .height(38.dp)
+                        .background(surface2, RectangleShape)
+                        .border(1.dp, borderSubtle, RectangleShape)
                         .semantics(mergeDescendants = true) { contentDescription = "Back" }
-                        .clickable(role = Role.Button, onClick = onBack)
+                        .clickable(role = Role.Button) {
+                            AeroHaptics.tick(view)
+                            onBack()
+                        }
                         .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(AeroSpace.Space4),
@@ -238,8 +247,8 @@ private fun TestLabScreen(
                         modifier = Modifier.size(16.dp),
                     )
                     Text(
-                        text = "Back",
-                        style = AeroType.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                        text = "BACK",
+                        style = AeroType.button.copy(fontSize = 11.sp),
                         color = textPrimary,
                     )
                 }
@@ -257,180 +266,183 @@ private fun TestLabScreen(
             verticalArrangement = Arrangement.spacedBy(AeroSpace.Space16),
         ) {
             // Live Test Status Card
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(AeroRadius.RadiusLg),
-                color = surface1,
-                border = BorderStroke(1.dp, AeroColors.AccentListening.copy(alpha = 0.55f)),
-            ) {
-                Column(modifier = Modifier.padding(AeroSpace.Space16)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = "LIVE TEST STATUS",
-                            style = AeroType.kicker,
-                            color = AeroColors.AccentListening,
-                        )
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(AeroRadius.RadiusSm))
-                                .background(surface2)
-                                .border(1.dp, borderSubtle, RoundedCornerShape(AeroRadius.RadiusSm))
-                                .padding(horizontal = 8.dp, vertical = 3.dp),
+            AeroStaggeredEntrance(index = 0) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RectangleShape,
+                    color = surface1,
+                    border = BorderStroke(1.dp, AeroColors.AccentListening.copy(alpha = 0.55f)),
+                ) {
+                    Column(modifier = Modifier.padding(AeroSpace.Space16)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Text(
-                                text = "STEPS TRIGGERED: $stepsTriggered",
-                                style = AeroType.mono.copy(fontSize = 10.sp),
-                                color = textPrimary,
+                                text = "LIVE TEST STATUS",
+                                style = AeroType.kicker,
+                                color = AeroColors.AccentListening,
                             )
+                            Box(
+                                modifier = Modifier
+                                    .background(surface2, RectangleShape)
+                                    .border(1.dp, borderSubtle, RectangleShape)
+                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                            ) {
+                                Text(
+                                    text = "STEPS TRIGGERED: $stepsTriggered",
+                                    style = AeroType.mono.copy(fontSize = 10.sp),
+                                    color = textPrimary,
+                                )
+                            }
                         }
+                        Spacer(Modifier.height(AeroSpace.Space8))
+                        Text(
+                            text = statusMessage,
+                            style = AeroType.bodyMedium,
+                            color = textPrimary,
+                        )
                     }
-                    Spacer(Modifier.height(AeroSpace.Space8))
-                    Text(
-                        text = statusMessage,
-                        style = AeroType.bodyMedium,
-                        color = textPrimary,
-                    )
                 }
             }
 
             // Button 1: Open Maps
-            AeroNeoPopButton(
-                text = "Open Maps",
-                onClick = onOpenMaps,
-                variant = if (darkThemeEnabled) NeoPopVariant.PRIMARY else NeoPopVariant.OBSIDIAN,
-                icon = AeroIcons.Map,
-                height = 52.dp,
-                modifier = Modifier.fillMaxWidth(),
-                contentDescriptionText = "Open Maps",
-            )
+            AeroStaggeredEntrance(index = 1) {
+                AeroNeoPopButton(
+                    text = "Open Maps",
+                    onClick = onOpenMaps,
+                    variant = if (darkThemeEnabled) NeoPopVariant.PRIMARY else NeoPopVariant.OBSIDIAN,
+                    icon = AeroIcons.Map,
+                    height = 50.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                    contentDescriptionText = "Open Maps",
+                )
+            }
 
-            // Button 2: Send $25 to Alex (Amber NeoPOP Confirmation Gate target)
-            AeroNeoPopButton(
-                text = "Send \$25 to Alex",
-                onClick = onSendTransfer,
-                variant = NeoPopVariant.AMBER,
-                icon = AeroIcons.Payments,
-                height = 52.dp,
-                modifier = Modifier.fillMaxWidth(),
-                contentDescriptionText = "Send \$25 to Alex",
-            )
+            // Button 2: Send $25 to Alex (Amber Confirmation Gate target)
+            AeroStaggeredEntrance(index = 2) {
+                AeroNeoPopButton(
+                    text = "Send \$25 to Alex",
+                    onClick = onSendTransfer,
+                    variant = NeoPopVariant.AMBER,
+                    icon = AeroIcons.Payments,
+                    height = 50.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                    contentDescriptionText = "Send \$25 to Alex",
+                )
+            }
 
-            // Control 3: Dark Theme Switch Card
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(AeroRadius.RadiusLg))
-                    .semantics(mergeDescendants = true) { contentDescription = "Dark Theme" }
-                    .toggleable(
-                        value = darkThemeEnabled,
-                        role = Role.Switch,
-                        onValueChange = onToggleDarkTheme,
-                    ),
-                shape = RoundedCornerShape(AeroRadius.RadiusLg),
-                color = surface1,
-                border = BorderStroke(1.dp, borderSubtle),
-            ) {
-                Row(
+            // Control 3: Dark Theme Mechanical Switch Card
+            AeroStaggeredEntrance(index = 3) {
+                Surface(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = AeroSpace.Space16, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                        .semantics(mergeDescendants = true) { contentDescription = "Dark Theme" }
+                        .toggleable(
+                            value = darkThemeEnabled,
+                            role = Role.Switch,
+                            onValueChange = { next ->
+                                AeroHaptics.toggle(view, next)
+                                onToggleDarkTheme(next)
+                            },
+                        ),
+                    shape = RectangleShape,
+                    color = surface1,
+                    border = BorderStroke(1.dp, borderSubtle),
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Dark Theme",
-                            style = AeroType.sectionTitle,
-                            color = textPrimary,
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = if (darkThemeEnabled) "Obsidian dark mode active" else "Light surface mode active",
-                            style = AeroType.caption,
-                            color = textSecondary,
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = AeroSpace.Space16, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Dark Theme",
+                                style = AeroType.sectionTitle,
+                                color = textPrimary,
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = if (darkThemeEnabled) "Obsidian dark mode active" else "Light surface mode active",
+                                style = AeroType.caption,
+                                color = textSecondary,
+                            )
+                        }
+                        Spacer(Modifier.width(AeroSpace.Space8))
+                        AeroToggle(
+                            checked = darkThemeEnabled,
+                            onCheckedChange = null,
                         )
                     }
-                    Spacer(Modifier.width(AeroSpace.Space8))
-                    Switch(
-                        checked = darkThemeEnabled,
-                        onCheckedChange = null,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = AeroColors.PrimaryOnFill,
-                            checkedTrackColor = AeroColors.AccentActing,
-                            uncheckedThumbColor = textPrimary,
-                            uncheckedTrackColor = surface2,
-                            uncheckedBorderColor = borderSubtle,
-                        ),
-                    )
                 }
             }
 
             // Control 4: VaultBank Secure Mode Card (real FLAG_SECURE toggle)
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(AeroRadius.RadiusLg),
-                color = if (darkThemeEnabled) Color(0xFF1A1012) else Color(0xFFFEF2F2),
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = if (secureModeEnabled) AeroColors.AccentDanger else AeroColors.AccentDanger.copy(alpha = 0.45f),
-                ),
-            ) {
-                Column(
-                    modifier = Modifier.padding(AeroSpace.Space16),
-                    verticalArrangement = Arrangement.spacedBy(AeroSpace.Space8),
+            AeroStaggeredEntrance(index = 4) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RectangleShape,
+                    color = if (darkThemeEnabled) Color(0xFF1A1012) else Color(0xFFFEF2F2),
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (secureModeEnabled) AeroColors.AccentDanger else AeroColors.AccentDanger.copy(alpha = 0.45f),
+                    ),
                 ) {
-                    Text(
-                        text = if (secureModeEnabled) {
-                            "FLAG_SECURE: ACTIVE — Screen Capture Blacked Out"
-                        } else {
-                            "FLAG_SECURE: OFF — Tap below to test banking auto-pause"
-                        },
-                        style = AeroType.mono.copy(fontSize = 11.sp),
-                        color = if (secureModeEnabled) AeroColors.AccentDanger else textSecondary,
-                    )
+                    Column(
+                        modifier = Modifier.padding(AeroSpace.Space16),
+                        verticalArrangement = Arrangement.spacedBy(AeroSpace.Space8),
+                    ) {
+                        Text(
+                            text = if (secureModeEnabled) {
+                                "FLAG_SECURE: ACTIVE — Screen Capture Blacked Out"
+                            } else {
+                                "FLAG_SECURE: OFF — Tap below to test banking auto-pause"
+                            },
+                            style = AeroType.mono.copy(fontSize = 10.5.sp),
+                            color = if (secureModeEnabled) AeroColors.AccentDanger else textSecondary,
+                        )
 
-                    AeroNeoPopButton(
-                        text = if (secureModeEnabled) "Exit VaultBank Secure Mode" else "VaultBank Secure Mode",
-                        onClick = onToggleSecureMode,
-                        variant = NeoPopVariant.DANGER,
-                        icon = Icons.Rounded.Lock,
-                        height = AeroSpace.TouchTarget,
-                        modifier = Modifier.fillMaxWidth(),
-                        contentDescriptionText = "VaultBank Secure Mode",
-                    )
+                        AeroNeoPopButton(
+                            text = if (secureModeEnabled) "Exit VaultBank Secure Mode" else "VaultBank Secure Mode",
+                            onClick = onToggleSecureMode,
+                            variant = NeoPopVariant.DANGER,
+                            icon = Icons.Rounded.Lock,
+                            height = AeroSpace.TouchTarget,
+                            modifier = Modifier.fillMaxWidth(),
+                            contentDescriptionText = "VaultBank Secure Mode",
+                        )
 
-                    AnimatedVisibility(visible = secureModeEnabled) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(AeroRadius.RadiusMd))
-                                .background(if (darkThemeEnabled) Color(0xFF2B1418) else Color(0xFFFEE2E2))
-                                .border(1.dp, AeroColors.AccentDanger, RoundedCornerShape(AeroRadius.RadiusMd))
-                                .padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Icon(
-                                imageVector = AeroIcons.AccountBalance,
-                                contentDescription = null,
-                                tint = AeroColors.AccentDanger,
-                                modifier = Modifier.size(20.dp),
-                            )
-                            Column {
-                                Text(
-                                    text = "VaultBank Checking ••4821",
-                                    style = AeroType.bodyMedium.copy(fontWeight = FontWeight.Bold),
-                                    color = if (darkThemeEnabled) Color(0xFFFECACA) else Color(0xFF7F1D1D),
+                        AnimatedVisibility(visible = secureModeEnabled) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(if (darkThemeEnabled) Color(0xFF2B1418) else Color(0xFFFEE2E2), RectangleShape)
+                                    .border(1.dp, AeroColors.AccentDanger, RectangleShape)
+                                    .padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Icon(
+                                    imageVector = AeroIcons.AccountBalance,
+                                    contentDescription = null,
+                                    tint = AeroColors.AccentDanger,
+                                    modifier = Modifier.size(20.dp),
                                 )
-                                Text(
-                                    text = "Protected screen — FLAG_SECURE active",
-                                    style = AeroType.caption,
-                                    color = if (darkThemeEnabled) Color(0xFFFCA5A5) else Color(0xFF991B1B),
-                                )
+                                Column {
+                                    Text(
+                                        text = "VaultBank Checking ••4821",
+                                        style = AeroType.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                                        color = if (darkThemeEnabled) Color(0xFFFECACA) else Color(0xFF7F1D1D),
+                                    )
+                                    Text(
+                                        text = "Protected screen — FLAG_SECURE active",
+                                        style = AeroType.caption,
+                                        color = if (darkThemeEnabled) Color(0xFFFCA5A5) else Color(0xFF991B1B),
+                                    )
+                                }
                             }
                         }
                     }
@@ -459,14 +471,15 @@ private fun TestLabScreen(
 
             Column(verticalArrangement = Arrangement.spacedBy(AeroSpace.Space8)) {
                 FEED_ITEMS.forEach { label ->
-                    val itemShape = RoundedCornerShape(AeroRadius.RadiusMd)
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(itemShape)
                             .semantics { contentDescription = label }
-                            .clickable { onSelectFeedItem(label) },
-                        shape = itemShape,
+                            .clickable {
+                                AeroHaptics.tick(view)
+                                onSelectFeedItem(label)
+                            },
+                        shape = RectangleShape,
                         color = surface1,
                         border = BorderStroke(1.dp, borderSubtle),
                     ) {

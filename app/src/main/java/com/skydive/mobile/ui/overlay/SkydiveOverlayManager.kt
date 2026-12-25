@@ -10,6 +10,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RectF
+import android.graphics.SweepGradient
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -23,11 +24,16 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
-import android.view.animation.DecelerateInterpolator
+import android.view.animation.LinearInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.core.content.res.ResourcesCompat
+import androidx.dynamicanimation.animation.DynamicAnimation
+import androidx.dynamicanimation.animation.SpringAnimation
+import androidx.dynamicanimation.animation.SpringForce
+import com.skydive.mobile.R
 import com.skydive.mobile.core.model.AgentState
 import com.skydive.mobile.core.model.ConfirmRequest
 import com.skydive.mobile.core.model.OpenCodeGoModels
@@ -36,9 +42,12 @@ import com.skydive.mobile.core.model.SessionSnapshot
 import com.skydive.mobile.core.model.StepLogEntry
 import com.skydive.mobile.core.model.UiRect
 import com.skydive.mobile.ui.MainActivity
+import com.skydive.mobile.ui.components.AeroHaptics
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.sin
 
 /**
  * Top Dynamic Island TYPE_ACCESSIBILITY_OVERLAY manager (zero SYSTEM_ALERT_WINDOW needed).
@@ -93,6 +102,13 @@ class SkydiveOverlayManager(
     private var stepsDrawerExpanded: Boolean = false
 
     private var orbPulseAnimator: ObjectAnimator? = null
+    private var idleDotAnimator: ObjectAnimator? = null
+    private var activeSpringAnims: MutableList<SpringAnimation> = mutableListOf()
+    private var pendingSpringTarget: View? = null
+    private var pendingSpringRunnable: Runnable? = null
+    private var fontSansRegular: Typeface? = null
+    private var fontSansBold: Typeface? = null
+    private var fontMonoBold: Typeface? = null
     private var attached: Boolean = false
 
     override fun attach(windowContext: Context) {
@@ -102,6 +118,7 @@ class SkydiveOverlayManager(
                 ?: return@runOnMain
             appContext = windowContext
             windowManager = wm
+            loadOverlayTypefaces(windowContext)
 
             val canvas = GuideCanvasView(windowContext)
             val canvasParams = WindowManager.LayoutParams(
@@ -169,6 +186,9 @@ class SkydiveOverlayManager(
 
     private fun detachInternal() {
         stopOrbPulse()
+        stopIdleDotPulse()
+        cancelSpringAnims()
+        activeOrbView?.stopMotion()
         activeOrbContainer?.animate()?.cancel()
         val wm = windowManager
         guideCanvasView?.let { view ->
@@ -326,6 +346,9 @@ class SkydiveOverlayManager(
 
         val previousMode = currentMode
         stopOrbPulse()
+        stopIdleDotPulse()
+        cancelSpringAnims()
+        activeOrbView?.stopMotion()
         activeOrbContainer?.animate()?.cancel()
         activeOrbView = null
         activeOrbContainer = null
@@ -386,20 +409,88 @@ class SkydiveOverlayManager(
         runCatching { wm.updateViewLayout(container, params) }
         container.requestLayout()
 
-        // Smooth downward Dynamic Island morph when changing chrome modes.
+        // Spring-driven Dynamic Island morph when changing chrome modes.
         if (addedView != null && previousMode != targetMode) {
-            addedView.pivotY = 0f
-            addedView.alpha = 0.72f
-            addedView.scaleY = 0.88f
-            addedView.animate()
-                .alpha(1f)
-                .scaleY(1f)
-                .setDuration(170L)
-                .setInterpolator(DecelerateInterpolator())
-                .start()
+            val isExpanding = targetMode != ChromeMode.IDLE_ISLAND
+            if (previousMode != ChromeMode.NONE) {
+                AeroHaptics.islandMorph(container, expanding = isExpanding)
+            }
+            animateIslandSpringMorph(addedView, expanding = isExpanding)
         }
 
         container.post { refreshInteractiveBounds() }
+    }
+
+    private fun loadOverlayTypefaces(ctx: Context) {
+        fontSansRegular = runCatching { ResourcesCompat.getFont(ctx, R.font.plus_jakarta_sans_regular) }.getOrNull()
+        fontSansBold = runCatching { ResourcesCompat.getFont(ctx, R.font.plus_jakarta_sans_bold) }.getOrNull()
+        fontMonoBold = runCatching { ResourcesCompat.getFont(ctx, R.font.jetbrains_mono_bold) }.getOrNull()
+    }
+
+    private fun sansRegular(): Typeface = fontSansRegular ?: Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+    private fun sansBold(): Typeface = fontSansBold ?: Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+    private fun monoBold(): Typeface = fontMonoBold ?: Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+
+    private fun animateIslandSpringMorph(target: View, expanding: Boolean) {
+        cancelSpringAnims()
+        target.pivotY = 0f
+        target.alpha = if (expanding) 0.65f else 0.80f
+        target.scaleX = if (expanding) 0.80f else 1.08f
+        target.scaleY = if (expanding) 0.78f else 1.08f
+
+        val damping = if (expanding) 0.74f else 0.86f
+        val stiffness = if (expanding) 380f else 520f
+
+        val runnable = Runnable {
+            pendingSpringRunnable = null
+            pendingSpringTarget = null
+            if (!attached || !target.isAttachedToWindow) return@Runnable
+            target.pivotX = target.width / 2f
+            val sx = SpringAnimation(target, DynamicAnimation.SCALE_X, 1f).apply {
+                spring = SpringForce(1f).setDampingRatio(damping).setStiffness(stiffness)
+            }
+            val sy = SpringAnimation(target, DynamicAnimation.SCALE_Y, 1f).apply {
+                spring = SpringForce(1f).setDampingRatio(damping).setStiffness(stiffness)
+            }
+            val al = SpringAnimation(target, DynamicAnimation.ALPHA, 1f).apply {
+                spring = SpringForce(1f).setDampingRatio(SpringForce.DAMPING_RATIO_NO_BOUNCY).setStiffness(480f)
+            }
+            activeSpringAnims.addAll(listOf(sx, sy, al))
+            sx.start()
+            sy.start()
+            al.start()
+        }
+        pendingSpringTarget = target
+        pendingSpringRunnable = runnable
+        target.post(runnable)
+    }
+
+    private fun cancelSpringAnims() {
+        pendingSpringRunnable?.let { r -> pendingSpringTarget?.removeCallbacks(r) }
+        pendingSpringRunnable = null
+        pendingSpringTarget = null
+        activeSpringAnims.forEach { it.cancel() }
+        activeSpringAnims.clear()
+    }
+
+    private fun startIdleDotPulse(halo: View) {
+        stopIdleDotPulse()
+        idleDotAnimator = ObjectAnimator.ofPropertyValuesHolder(
+            halo,
+            PropertyValuesHolder.ofFloat(View.SCALE_X, 0.78f, 1.24f),
+            PropertyValuesHolder.ofFloat(View.SCALE_Y, 0.78f, 1.24f),
+            PropertyValuesHolder.ofFloat(View.ALPHA, 0.45f, 1.0f),
+        ).apply {
+            duration = 1600L
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            start()
+        }
+    }
+
+    private fun stopIdleDotPulse() {
+        idleDotAnimator?.cancel()
+        idleDotAnimator = null
     }
 
     /**
@@ -448,6 +539,9 @@ class SkydiveOverlayManager(
         dotHalo.addView(dotCore)
         leftSlot.addView(dotHalo)
         pill.addView(leftSlot)
+        if (wakeWordArmed) {
+            startIdleDotPulse(dotHalo)
+        }
 
         // Center 40dp clean black dead-zone spacer for front camera punch-hole
         pill.addView(
@@ -462,7 +556,7 @@ class SkydiveOverlayManager(
             setTextColor(COLOR_TEXT_PRIMARY)
             textSize = 10f
             letterSpacing = 0.14f
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            typeface = monoBold()
             maxLines = 1
             isSingleLine = true
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
@@ -611,11 +705,13 @@ class SkydiveOverlayManager(
         // Center: State/Step micro-row + crisp 1-to-2 line white caption (tappable for Steps drawer)
         val centerCol = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
+            contentDescription = "Toggle AERO steps timeline"
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginStart = dp(ctx, 12)
                 marginEnd = dp(ctx, 10)
             }
             setOnClickListener {
+                AeroHaptics.tick(this)
                 stepsDrawerExpanded = !stepsDrawerExpanded
                 renderSnapshotInternal(lastSnapshot)
             }
@@ -658,7 +754,7 @@ class SkydiveOverlayManager(
             setTextColor(accentColor)
             textSize = 10f
             letterSpacing = 0.09f
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            typeface = monoBold()
             maxLines = 1
             isSingleLine = true
             ellipsize = TextUtils.TruncateAt.END
@@ -674,7 +770,7 @@ class SkydiveOverlayManager(
             text = captionFor(state)
             setTextColor(COLOR_TEXT_PRIMARY)
             textSize = 13f
-            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+            typeface = sansRegular()
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
             setPadding(0, dp(ctx, 3), 0, 0)
@@ -1009,12 +1105,16 @@ class SkydiveOverlayManager(
         }
         val dismiss = TextView(ctx).apply {
             text = "HIDE"
+            contentDescription = "Hide Privacy Pause island"
             setTextColor(COLOR_ACCENT_CONFIRM)
             textSize = 10.5f
             letterSpacing = 0.08f
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            setPadding(dp(ctx, 10), dp(ctx, 4), dp(ctx, 2), dp(ctx, 4))
-            setOnClickListener { onCollapseToIdle() }
+            typeface = monoBold()
+            setPadding(dp(ctx, 12), dp(ctx, 10), dp(ctx, 8), dp(ctx, 10))
+            setOnClickListener {
+                AeroHaptics.tick(this)
+                onCollapseToIdle()
+            }
         }
 
         banner.addView(lockBadge)
@@ -1071,14 +1171,18 @@ class SkydiveOverlayManager(
     ): TextView = TextView(ctx).apply {
         text = label
         setTextColor(textColor)
-        textSize = 11.5f
-        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        textSize = 11f
+        letterSpacing = 0.06f
+        typeface = sansBold()
         gravity = Gravity.CENTER
         maxLines = 1
         isSingleLine = true
         setPadding(dp(ctx, 10), dp(ctx, 5), dp(ctx, 10), dp(ctx, 5))
-        background = roundedRect(fillColor, dp(ctx, 999), strokeColor, dp(ctx, 1))
-        setOnClickListener { onClick() }
+        background = roundedRect(fillColor, 0, strokeColor, dp(ctx, 1))
+        setOnClickListener {
+            AeroHaptics.tick(this)
+            onClick()
+        }
     }
 
     private fun makeCardActionButton(
@@ -1091,14 +1195,17 @@ class SkydiveOverlayManager(
     ): TextView = TextView(ctx).apply {
         text = label
         setTextColor(textColor)
-        textSize = 12.5f
-        letterSpacing = 0.08f
-        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        textSize = 12f
+        letterSpacing = 0.10f
+        typeface = sansBold()
         gravity = Gravity.CENTER
         maxLines = 1
         isSingleLine = true
-        background = roundedRect(fillColor, dp(ctx, 12), strokeColor, dp(ctx, 1))
-        setOnClickListener { onClick() }
+        background = roundedRect(fillColor, 0, strokeColor, dp(ctx, 1))
+        setOnClickListener {
+            AeroHaptics.buttonDown(this)
+            onClick()
+        }
     }
 
     private fun stepProgressFor(snapshot: SessionSnapshot): Pair<Int, Int>? = when (val st = snapshot.state) {
@@ -1323,6 +1430,12 @@ class SkydiveOverlayManager(
         private var agentState: AgentState = AgentState.Idle
         private var ringColor: Int = COLOR_ACCENT_LISTENING
         private var micLevel: Float = 0f
+        private var motionPhase: Float = 0f
+        private var motionAnimator: ValueAnimator? = null
+        private var cachedSweepW: Int = -1
+        private var cachedSweepH: Int = -1
+        private var cachedSweepColor: Int = 0
+        private var cachedSweepShader: SweepGradient? = null
 
         private val corePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -1330,8 +1443,13 @@ class SkydiveOverlayManager(
         }
         private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 2.0f * density
+            strokeWidth = 1.6f * density
             color = COLOR_ACCENT_LISTENING
+        }
+        private val sweepPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeWidth = 2.2f * density
         }
         private val rmsHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -1354,13 +1472,46 @@ class SkydiveOverlayManager(
         fun setVisualState(state: AgentState, accent: Int) {
             agentState = state
             ringColor = accent
-            ringPaint.color = accent
+            ringPaint.color = withAlphaStatic(accent, 95)
+            val shouldAnimate = (state as? AgentState.Listening)?.isMicActive == true ||
+                state is AgentState.Thinking ||
+                state is AgentState.Acting ||
+                state is AgentState.Guiding
+            if (shouldAnimate) {
+                startMotion()
+            } else {
+                stopMotion()
+            }
             invalidate()
         }
 
         fun setMicLevel(level: Float) {
             micLevel = level.coerceIn(0f, 1f)
             invalidate()
+        }
+
+        private fun startMotion() {
+            if (motionAnimator != null) return
+            motionAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 1400L
+                repeatCount = ValueAnimator.INFINITE
+                interpolator = LinearInterpolator()
+                addUpdateListener {
+                    motionPhase = it.animatedValue as Float
+                    invalidate()
+                }
+                start()
+            }
+        }
+
+        fun stopMotion() {
+            motionAnimator?.cancel()
+            motionAnimator = null
+        }
+
+        override fun onDetachedFromWindow() {
+            stopMotion()
+            super.onDetachedFromWindow()
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -1370,7 +1521,7 @@ class SkydiveOverlayManager(
             if (w <= 0f || h <= 0f) return
             val cx = w / 2f
             val cy = h / 2f
-            val ringHalf = ringPaint.strokeWidth / 2f
+            val ringHalf = sweepPaint.strokeWidth / 2f
             val radius = (minOf(w, h) / 2f) - ringHalf - 1f
             val u = minOf(w, h) / 48f
 
@@ -1390,13 +1541,39 @@ class SkydiveOverlayManager(
                 canvas.drawCircle(cx, cy, glowRadius, rmsHaloPaint)
             }
 
-            // State-colored ring
+            // Base hairline ring + rotating luminous orbital sweep when active
             canvas.drawCircle(cx, cy, radius, ringPaint)
+            if (motionAnimator != null) {
+                if (cachedSweepShader == null || cachedSweepW != width || cachedSweepH != height || cachedSweepColor != ringColor) {
+                    cachedSweepW = width
+                    cachedSweepH = height
+                    cachedSweepColor = ringColor
+                    cachedSweepShader = SweepGradient(
+                        cx,
+                        cy,
+                        intArrayOf(
+                            Color.TRANSPARENT,
+                            Color.TRANSPARENT,
+                            withAlphaStatic(ringColor, 180),
+                            ringColor,
+                        ),
+                        floatArrayOf(0f, 0.55f, 0.85f, 1f),
+                    )
+                }
+                canvas.save()
+                canvas.rotate(motionPhase * 360f, cx, cy)
+                sweepPaint.shader = cachedSweepShader
+                canvas.drawCircle(cx, cy, radius, sweepPaint)
+                canvas.restore()
+            } else {
+                ringPaint.color = ringColor
+                canvas.drawCircle(cx, cy, radius, ringPaint)
+            }
 
-            // Crisp scalable white vector glyph
+            // Crisp scalable white vector glyph or live 5-bar waveform when recording
             when (val st = agentState) {
                 is AgentState.Listening -> {
-                    if (st.isMicActive) drawMicIcon(canvas, cx, cy, u)
+                    if (st.isMicActive) drawWaveformBars(canvas, cx, cy, u)
                     else drawCheckIcon(canvas, cx, cy, u)
                 }
 
@@ -1408,6 +1585,27 @@ class SkydiveOverlayManager(
                 is AgentState.SecurePaused,
                 is AgentState.UserOverride,
                 -> drawStopSquareIcon(canvas, cx, cy, u)
+            }
+        }
+
+        private fun drawWaveformBars(canvas: Canvas, cx: Float, cy: Float, u: Float) {
+            val barCount = 5
+            val barW = 2.6f * u
+            val gap = 2.2f * u
+            val totalW = barCount * barW + (barCount - 1) * gap
+            val startX = cx - totalW / 2f
+            val minH = 4.2f * u
+            val maxH = 18.0f * u
+            val centerIdx = (barCount - 1) / 2f
+
+            for (i in 0 until barCount) {
+                val distNorm = 1f - (abs(i - centerIdx) / centerIdx) * 0.45f
+                val wave = 0.5f + 0.5f * sin(motionPhase * 4.0 * PI + i * 1.1).toFloat()
+                val energy = (0.30f + micLevel * 0.80f).coerceIn(0.30f, 1f)
+                val barH = minH + (maxH - minH) * (energy * distNorm * (0.40f + 0.60f * wave)).coerceIn(0.15f, 1f)
+                val x = startX + i * (barW + gap)
+                tempRect.set(x, cy - barH / 2f, x + barW, cy + barH / 2f)
+                canvas.drawRoundRect(tempRect, 1.0f * u, 1.0f * u, iconFillPaint)
             }
         }
 
@@ -1469,15 +1667,15 @@ class SkydiveOverlayManager(
     private companion object {
         const val ISLAND_TOP_MARGIN_DP = 8
 
-        val COLOR_ISLAND_BLACK = Color.parseColor("#FF000000")
-        val COLOR_ISLAND_GLASS = Color.parseColor("#FA050507")
-        val COLOR_SURFACE_1 = Color.parseColor("#0E0E10")
-        val COLOR_SURFACE_2 = Color.parseColor("#161619")
-        val COLOR_BORDER_SUBTLE = Color.parseColor("#27272A")
-        val COLOR_BORDER_CRISP = Color.parseColor("#323238")
-        val COLOR_TEXT_PRIMARY = Color.parseColor("#FAFAFA")
-        val COLOR_TEXT_SECONDARY = Color.parseColor("#A1A1AA")
-        val COLOR_TEXT_MUTED = Color.parseColor("#71717A")
+        val COLOR_ISLAND_BLACK = Color.parseColor("#FF07080A")
+        val COLOR_ISLAND_GLASS = Color.parseColor("#FC0B0C0F")
+        val COLOR_SURFACE_1 = Color.parseColor("#111318")
+        val COLOR_SURFACE_2 = Color.parseColor("#171A21")
+        val COLOR_BORDER_SUBTLE = Color.parseColor("#2A2F3B")
+        val COLOR_BORDER_CRISP = Color.parseColor("#3B4252")
+        val COLOR_TEXT_PRIMARY = Color.parseColor("#F4F6F9")
+        val COLOR_TEXT_SECONDARY = Color.parseColor("#B3C0D0")
+        val COLOR_TEXT_MUTED = Color.parseColor("#7A889B")
 
         val COLOR_ACCENT_LISTENING = Color.parseColor("#22D3EE")
         val COLOR_ACCENT_THINKING = Color.parseColor("#A78BFA")
