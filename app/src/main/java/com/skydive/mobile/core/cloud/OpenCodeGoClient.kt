@@ -1255,7 +1255,15 @@ class OpenCodeGoClient(
 
     private fun JsonElement?.asStringOrNull(): String? = (this as? JsonPrimitive)?.contentOrNull
 
-    private fun JsonElement?.asIntOrNull(): Int? = (this as? JsonPrimitive)?.intOrNull
+    private fun JsonElement?.asIntOrNull(): Int? {
+        val primitive = this as? JsonPrimitive ?: return null
+        primitive.intOrNull?.let { return it }
+        val d = primitive.doubleOrNull ?: return null
+        if (!d.isFinite()) return null
+        val rounded = Math.round(d)
+        if (rounded < Int.MIN_VALUE || rounded > Int.MAX_VALUE) return null
+        return rounded.toInt()
+    }
 
     private fun JsonElement?.asDoubleOrNull(): Double? = (this as? JsonPrimitive)?.doubleOrNull
 

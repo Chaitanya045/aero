@@ -252,8 +252,28 @@ class MutatingActionIdempotencyLock(
         )
 
         fun classifyMutatingAction(action: UiAction, targetLabel: String = ""): MutatingCategory? {
-            if (action is UiAction.TypeText && action.submit) {
-                return MutatingCategory.SUBMIT
+            when (action) {
+                is UiAction.TypeText -> return if (action.submit) MutatingCategory.SUBMIT else null
+                is UiAction.Tap,
+                is UiAction.ClickNode,
+                is UiAction.LongPress,
+                is UiAction.Swipe,
+                -> Unit
+                is UiAction.Scroll,
+                is UiAction.ScrollNode,
+                is UiAction.GoBack,
+                is UiAction.GoHome,
+                is UiAction.OpenApp,
+                is UiAction.HideKeyboard,
+                is UiAction.RefreshWebView,
+                is UiAction.Remember,
+                is UiAction.Wait,
+                is UiAction.AskUser,
+                is UiAction.FinishTask,
+                is UiAction.SpeakOnly,
+                is UiAction.GuideHighlight,
+                is UiAction.Stop,
+                -> return null
             }
             val text = PiiRedactor.stripInvisibleChars(
                 buildString {

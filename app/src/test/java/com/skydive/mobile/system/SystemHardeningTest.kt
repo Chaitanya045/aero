@@ -946,6 +946,57 @@ class SystemHardeningTest {
         }
     }
 
+    @Test
+    fun androidDeviceDriverPreservesPiiRedactionRectsAcrossDoubleRedactionOnDemandVisual() {
+        val rawSnapshot = ScreenSnapshot(
+            generation = 1L,
+            timestampMs = 1000L,
+            packageName = "com.example.console",
+            screenWidth = 1080,
+            screenHeight = 2400,
+            nodes = listOf(
+                UiNode(id = 1, text = "OTP is 839201", bounds = UiRect(60, 220, 900, 320)),
+                UiNode(id = 2, text = "Owner: priya.sharma@acme.co.in", bounds = UiRect(60, 360, 900, 460)),
+            ),
+        )
+        // Simulate pass 1 inside AndroidDeviceDriver.captureSnapshot().
+        val firstPass = PiiRedactor().redact(rawSnapshot)
+        assertEquals(2, firstPass.redactionRects.size)
+
+        val fakeAudio = object : AudioCoordinator {
+            override val isSpeakerHalfDuplex: Boolean = false
+            override val micRmsFlow = kotlinx.coroutines.flow.MutableStateFlow(0f)
+            override fun isHeadsetConnected(): Boolean = false
+            override fun speak(text: String, onDone: (() -> Unit)?) = Unit
+            override fun stopSpeaking() = Unit
+            override fun startListening(onPartial: (String) -> Unit, onFinal: (String) -> Unit, onError: (String) -> Unit) = Unit
+            override fun finishListeningAndTranscribe() = Unit
+            override fun stopListening() = Unit
+            override fun release() = Unit
+        }
+        val driver = AndroidDeviceDriver(
+            context = android.content.ContextWrapper(null),
+            voiceCoordinator = fakeAudio,
+        )
+
+        // Simulate pass 2 inside captureOnDemandVisual() with no caller rects: MUST still keep all 2 PII rects!
+        val (_, combinedNoCaller) = driver.resolveOnDemandRedactionRects(
+            snapshot = firstPass.snapshot,
+            callerRedactionRects = emptyList(),
+        )
+        assertEquals(firstPass.redactionRects, combinedNoCaller)
+
+        // Extra caller rect is merged cleanly and deduplicated.
+        val extraRect = UiRect(0, 500, 400, 600)
+        val (_, combinedWithCaller) = driver.resolveOnDemandRedactionRects(
+            snapshot = firstPass.snapshot,
+            callerRedactionRects = listOf(firstPass.redactionRects.first(), extraRect),
+        )
+        assertEquals(3, combinedWithCaller.size)
+        assertTrue(combinedWithCaller.containsAll(firstPass.redactionRects))
+        assertTrue(combinedWithCaller.contains(extraRect))
+    }
+
     // -------------------------------------------------------------------------
     // Test fakes
     // -------------------------------------------------------------------------

@@ -144,12 +144,37 @@ class InfoPool(
         ctx
     }
 
+    @Synchronized
+    fun clearPendingAskUser() = synchronized(lock) {
+        _pendingAskUser = null
+    }
+
     /**
-     * Resumes the suspended task using the user's answer, preserving [PendingAskUserContext.originalGoal]
-     * and recording the answer in [importantNotes].
+     * Atomically consumes [pendingAskUser] only if its age relative to [nowMs] is within [maxAgeMs].
+     * Always clears [pendingAskUser] when expired (or consumed) and returns `null` if expired.
      */
-    fun resumeFromUserAnswer(userAnswer: String): ResumedAskUserContext? = synchronized(lock) {
+    @Synchronized
+    fun consumePendingAskUserIfFresh(
+        nowMs: Long,
+        maxAgeMs: Long = DEFAULT_PENDING_ASK_USER_TTL_MS,
+    ): PendingAskUserContext? = synchronized(lock) {
         val pending = _pendingAskUser ?: return@synchronized null
+        val ageMs = nowMs - pending.createdAtMs
+        _pendingAskUser = null
+        if (ageMs < 0L || ageMs > maxAgeMs.coerceAtLeast(0L)) {
+            return@synchronized null
+        }
+        pending
+    }
+
+    /**
+     * Resumes a previously consumed [PendingAskUserContext] using the user's answer, preserving
+     * [PendingAskUserContext.originalGoal] and recording the answer in [importantNotes].
+     */
+    fun resumeFromUserAnswer(
+        pending: PendingAskUserContext,
+        userAnswer: String,
+    ): ResumedAskUserContext = synchronized(lock) {
         val answerClean = userAnswer.trim()
         _goal = pending.originalGoal
         if (_planSteps.isEmpty() && pending.planSteps.isNotEmpty()) {
@@ -164,6 +189,15 @@ class InfoPool(
             resumedFromStepIndex = pending.stepIndex,
             packageName = pending.packageName,
         )
+    }
+
+    /**
+     * Resumes the suspended task using the user's answer, preserving [PendingAskUserContext.originalGoal]
+     * and recording the answer in [importantNotes].
+     */
+    fun resumeFromUserAnswer(userAnswer: String): ResumedAskUserContext? = synchronized(lock) {
+        val pending = _pendingAskUser ?: return@synchronized null
+        resumeFromUserAnswer(pending, userAnswer)
     }
 
     /**
@@ -234,6 +268,7 @@ class InfoPool(
     companion object {
         const val DEFAULT_MAX_STEP_SUMMARIES = 30
         const val DEFAULT_MAX_NOTES = 20
+        const val DEFAULT_PENDING_ASK_USER_TTL_MS = 180_000L
 
         fun retainLatestImageIndices(
             imageMessageIndices: List<Int>,

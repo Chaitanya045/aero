@@ -77,6 +77,9 @@ class PiiRedactor {
                 if (totalMatches > 0) {
                     redactedCount += totalMatches
                     redactionRects.add(padAndClamp(node.bounds, effectivePad, maxW, maxH))
+                } else if (containsRedactionSentinel(textRes.text, descRes.text, hintRes.text, stateRes.text)) {
+                    // Defense-in-depth: preserve >=8px visual masking rect across double-redaction passes.
+                    redactionRects.add(padAndClamp(node.bounds, effectivePad, maxW, maxH))
                 }
 
                 node.copy(
@@ -88,9 +91,14 @@ class PiiRedactor {
             }
         }
 
+        val combinedRects = (snapshot.piiRedactionRects + redactionRects).distinct()
+
         return RedactedSnapshot(
-            snapshot = snapshot.copy(nodes = sanitizedNodes),
-            redactionRects = redactionRects,
+            snapshot = snapshot.copy(
+                nodes = sanitizedNodes,
+                piiRedactionRects = combinedRects,
+            ),
+            redactionRects = combinedRects,
             redactedCount = redactedCount,
         )
     }
@@ -326,6 +334,10 @@ class PiiRedactor {
         const val MASK_JWT = "[REDACTED_JWT]"
         const val MASK_EMAIL = "[REDACTED_EMAIL]"
         const val MASK_PHONE = "[REDACTED_PHONE]"
+        private const val REDACTED_SENTINEL_PREFIX = "[REDACTED_"
+
+        private fun containsRedactionSentinel(vararg values: String): Boolean =
+            values.any { it.contains(REDACTED_SENTINEL_PREFIX) }
 
         private val INVISIBLE_CHARS_REGEX = Regex(
             "[\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF\u00AD]",

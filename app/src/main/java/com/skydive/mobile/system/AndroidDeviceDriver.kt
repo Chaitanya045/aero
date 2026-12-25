@@ -16,6 +16,7 @@ import com.skydive.mobile.core.model.UiAction
 import com.skydive.mobile.core.model.UiNode
 import com.skydive.mobile.core.model.UiRect
 import com.skydive.mobile.core.safety.PiiRedactor
+import com.skydive.mobile.core.safety.RedactedSnapshot
 import kotlinx.coroutines.delay
 import java.util.concurrent.atomic.AtomicLong
 
@@ -97,6 +98,7 @@ class AndroidDeviceDriver(
             meanLuma = meanLuma,
             frameHash = frameHash,
             isSecureScreen = isSecureScreen,
+            piiRedactionRects = redacted.redactionRects,
         )
     }
 
@@ -108,28 +110,14 @@ class AndroidDeviceDriver(
         redactionRects: List<UiRect>,
     ): ByteArray? {
         val service = SkydiveAccessibilityService.instance
-        val (screenWidth, screenHeight) = if (snapshot != null && snapshot.screenWidth > 0 && snapshot.screenHeight > 0) {
-            snapshot.screenWidth to snapshot.screenHeight
-        } else {
-            readDisplayDimensions()
-        }
-        val nodes = snapshot?.nodes ?: lastCapturedNodes
         if (snapshot?.isSecureScreen == true) return null
 
-        val tempSnapshot = snapshot ?: ScreenSnapshot(
-            generation = generationCounter.get(),
-            timestampMs = System.currentTimeMillis(),
-            packageName = service?.currentForegroundPackage().orEmpty(),
-            screenWidth = screenWidth,
-            screenHeight = screenHeight,
-            nodes = nodes,
+        val (redacted, combinedRects) = resolveOnDemandRedactionRects(
+            snapshot = snapshot,
+            callerRedactionRects = redactionRects,
         )
-        val redacted = piiRedactor.redact(tempSnapshot)
-        val combinedRects = if (redactionRects.isEmpty()) {
-            redacted.redactionRects
-        } else {
-            (redacted.redactionRects + redactionRects).distinct()
-        }
+        val screenWidth = redacted.snapshot.screenWidth.coerceAtLeast(1)
+        val screenHeight = redacted.snapshot.screenHeight.coerceAtLeast(1)
         val overlayBounds = activeOverlayRenderer()?.currentInteractiveBounds().orEmpty()
         val outcome = captureSinglePassVisualInternal(
             service = service,
@@ -140,6 +128,34 @@ class AndroidDeviceDriver(
             piiRedactionRects = combinedRects,
         )
         return if (outcome.secureBlocked) null else outcome.jpegBytes
+    }
+
+    internal fun resolveOnDemandRedactionRects(
+        snapshot: ScreenSnapshot?,
+        callerRedactionRects: List<UiRect> = emptyList(),
+    ): Pair<RedactedSnapshot, List<UiRect>> {
+        val service = SkydiveAccessibilityService.instance
+        val (screenWidth, screenHeight) = if (snapshot != null && snapshot.screenWidth > 0 && snapshot.screenHeight > 0) {
+            snapshot.screenWidth to snapshot.screenHeight
+        } else {
+            readDisplayDimensions()
+        }
+        val nodes = snapshot?.nodes ?: lastCapturedNodes
+        val tempSnapshot = snapshot ?: ScreenSnapshot(
+            generation = generationCounter.get(),
+            timestampMs = System.currentTimeMillis(),
+            packageName = service?.currentForegroundPackage().orEmpty(),
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            nodes = nodes,
+        )
+        val redacted = piiRedactor.redact(tempSnapshot)
+        val combinedRects = (
+            redacted.redactionRects +
+                snapshot?.piiRedactionRects.orEmpty() +
+                callerRedactionRects
+            ).distinct()
+        return redacted to combinedRects
     }
 
     override suspend fun hideKeyboard(): Boolean =

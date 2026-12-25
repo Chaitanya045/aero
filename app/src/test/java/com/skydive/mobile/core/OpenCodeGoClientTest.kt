@@ -835,4 +835,109 @@ class OpenCodeGoClientTest {
         assertTrue(user1.contains("Installed Apps: Gmail, Maps"))
         assertTrue(user1.contains("Directive: STRATEGY SWITCH REQUIRED: test directive"))
     }
+
+    @Test
+    fun roundsFiniteFloatCoordinatesAndNodeIdsInToolArguments() = runBlocking {
+        val snapshot = ScreenSnapshot(
+            generation = 1L,
+            timestampMs = 1000L,
+            packageName = "com.example.app",
+            screenWidth = 1080,
+            screenHeight = 2000,
+            nodes = listOf(
+                UiNode(id = 5, text = "Continue", bounds = UiRect(100, 1200, 900, 1360), clickable = true),
+            ),
+        )
+        val client = OpenCodeGoClient(
+            config = CloudConfig(
+                baseUrl = server.url("/zen/go/v1").toString(),
+                apiKey = "test-key",
+                modelId = "deepseek-v4.1-flash-fast",
+            ),
+        )
+
+        // 1. Tap with float coordinates 500.0 and 249.6 -> rounds to (500, 250) -> denormalizes to (541, 501).
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "model": "deepseek-v4.1-flash-fast",
+                  "choices": [{
+                    "message": {
+                      "role": "assistant",
+                      "tool_calls": [{
+                        "id": "call_float_tap",
+                        "type": "function",
+                        "function": {
+                          "name": "tap",
+                          "arguments": "{\"x\": 500.0, \"y\": 249.6, \"label\": \"Float Target\"}"
+                        }
+                      }]
+                    }
+                  }]
+                }
+                """.trimIndent(),
+            ),
+        )
+        // 2. click_node with float node_id 5.0 -> rounds to 5.
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "model": "deepseek-v4.1-flash-fast",
+                  "choices": [{
+                    "message": {
+                      "role": "assistant",
+                      "tool_calls": [{
+                        "id": "call_float_click",
+                        "type": "function",
+                        "function": {
+                          "name": "click_node",
+                          "arguments": "{\"node_id\": 5.0, \"label\": \"Continue\"}"
+                        }
+                      }]
+                    }
+                  }]
+                }
+                """.trimIndent(),
+            ),
+        )
+        // 3. Swipe with float coordinates.
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "model": "deepseek-v4.1-flash-fast",
+                  "choices": [{
+                    "message": {
+                      "role": "assistant",
+                      "tool_calls": [{
+                        "id": "call_float_swipe",
+                        "type": "function",
+                        "function": {
+                          "name": "swipe",
+                          "arguments": "{\"start_x\": 499.7, \"start_y\": 800.2, \"end_x\": 500.4, \"end_y\": 199.8}"
+                        }
+                      }]
+                    }
+                  }]
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val tap = client.planNextAction("tap float", snapshot, ExecutionMode.ACT).action as UiAction.Tap
+        assertEquals(541, tap.x)
+        assertEquals(501, tap.y)
+        assertEquals("Float Target", tap.label)
+
+        val click = client.planNextAction("click continue", snapshot, ExecutionMode.ACT).action as UiAction.ClickNode
+        assertEquals(5, click.nodeId)
+
+        val swipe = client.planNextAction("swipe float", snapshot, ExecutionMode.ACT).action as UiAction.Swipe
+        assertEquals(541, swipe.startX)
+        assertEquals(1602, swipe.startY)
+        assertEquals(541, swipe.endX)
+        assertEquals(400, swipe.endY)
+    }
 }

@@ -55,6 +55,7 @@ data class ScreenSnapshot(
     val isSecureScreen: Boolean = false,
     val overlayExclusionBounds: List<UiRect> = emptyList(),
     val degraded: Boolean = false,
+    val piiRedactionRects: List<UiRect> = emptyList(),
 ) {
     fun fingerprint(): ScreenFingerprint {
         var h = -3750763034362895579L // FNV-1a 64-bit offset basis
