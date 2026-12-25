@@ -1,6 +1,7 @@
 package com.skydive.mobile.core
 
 import com.skydive.mobile.core.model.ScreenSnapshot
+import com.skydive.mobile.core.model.ScrollDirection
 import com.skydive.mobile.core.model.UiAction
 import com.skydive.mobile.core.model.UiNode
 import com.skydive.mobile.core.model.UiRect
@@ -428,5 +429,85 @@ class DeterministicSeatbeltsTest {
         } finally {
             executor.shutdownNow()
         }
+    }
+
+    @Test
+    fun idempotencyLockIgnoresNonMutatingNavigationActionsEvenWithMutatingIntentReasons() {
+        val nonMutatingActions = listOf(
+            UiAction.Scroll(ScrollDirection.DOWN, intentReason = "Scroll to find Delete button"),
+            UiAction.ScrollNode(nodeId = 2, direction = ScrollDirection.DOWN, intentReason = "Scroll list to Pay button"),
+            UiAction.GoBack(intentReason = "Go back from Delete screen"),
+            UiAction.GoHome(intentReason = "Return home after Send"),
+            UiAction.OpenApp("PayPal", intentReason = "Open PayPal to pay invoice"),
+            UiAction.HideKeyboard(intentReason = "Hide keyboard before Submit"),
+            UiAction.RefreshWebView(intentReason = "Refresh payment checkout"),
+            UiAction.Remember("Remember to delete draft", intentReason = "Save delete note"),
+            UiAction.Wait(500L, intentReason = "Wait for send confirmation"),
+            UiAction.AskUser("Should I delete this?", intentReason = "Confirm delete"),
+            UiAction.FinishTask("Payment completed", intentReason = "Finish payment"),
+            UiAction.SpeakOnly("Ready to submit", intentReason = "Speak submit"),
+            UiAction.GuideHighlight(UiRect(10, 10, 100, 100), "Delete", "Tap Delete", intentReason = "Highlight Delete"),
+            UiAction.Stop(reason = "Cancelled delete"),
+            UiAction.TypeText(text = "delete everything", submit = false, intentReason = "Type delete query"),
+        )
+        for (action in nonMutatingActions) {
+            assertNull(
+                "Expected non-mutating action $action to classify as null",
+                MutatingActionIdempotencyLock.classifyMutatingAction(action, targetLabel = "Delete Pay Send Submit"),
+            )
+        }
+
+        // Mutating action variants MUST still be classified accurately.
+        assertEquals(
+            MutatingCategory.DELETE,
+            MutatingActionIdempotencyLock.classifyMutatingAction(UiAction.Tap(100, 100, label = "Delete")),
+        )
+        assertEquals(
+            MutatingCategory.PAYMENT,
+            MutatingActionIdempotencyLock.classifyMutatingAction(UiAction.ClickNode(1, label = "Pay $25")),
+        )
+        assertEquals(
+            MutatingCategory.DELETE,
+            MutatingActionIdempotencyLock.classifyMutatingAction(UiAction.LongPress(100, 100, intentReason = "Long press Delete")),
+        )
+        assertEquals(
+            MutatingCategory.DELETE,
+            MutatingActionIdempotencyLock.classifyMutatingAction(UiAction.Swipe(900, 400, 100, 400, intentReason = "Swipe to delete item")),
+        )
+        assertEquals(
+            MutatingCategory.SUBMIT,
+            MutatingActionIdempotencyLock.classifyMutatingAction(UiAction.TypeText("hello", submit = true)),
+        )
+    }
+
+    @Test
+    fun infoPoolClearPendingAskUserAndTtlExpiryDiscardStaleQuestions() {
+        val pool = InfoPool()
+        pool.startTask("Email Q4 report to Alex")
+        pool.pauseForUserQuestion(
+            question = "Which Alex?",
+            stepIndex = 1,
+            packageName = "com.example.mail",
+            nowMs = 10_000L,
+        )
+        assertNotNull(pool.pendingAskUser)
+
+        // Explicit clearPendingAskUser wipes pendingAskUser without touching goal.
+        pool.clearPendingAskUser()
+        assertNull(pool.pendingAskUser)
+        assertEquals("Email Q4 report to Alex", pool.goal)
+
+        // Fresh consume within 180s TTL succeeds and clears pendingAskUser.
+        pool.pauseForUserQuestion("Which Alex?", stepIndex = 1, packageName = "com.example.mail", nowMs = 10_000L)
+        val fresh = pool.consumePendingAskUserIfFresh(nowMs = 10_000L + InfoPool.DEFAULT_PENDING_ASK_USER_TTL_MS)
+        assertNotNull(fresh)
+        assertEquals("Which Alex?", fresh!!.question)
+        assertNull(pool.pendingAskUser)
+
+        // Expired (> 180s TTL) returns null AND clears pendingAskUser.
+        pool.pauseForUserQuestion("Which Alex?", stepIndex = 1, packageName = "com.example.mail", nowMs = 10_000L)
+        val expired = pool.consumePendingAskUserIfFresh(nowMs = 10_000L + InfoPool.DEFAULT_PENDING_ASK_USER_TTL_MS + 1L)
+        assertNull(expired)
+        assertNull(pool.pendingAskUser)
     }
 }

@@ -1,23 +1,28 @@
 package com.skydive.mobile.core.state
 
 import com.skydive.mobile.core.model.AgentState
+import com.skydive.mobile.core.model.CloudPlanContext
 import com.skydive.mobile.core.model.CloudPlanner
 import com.skydive.mobile.core.model.ConfirmRequest
 import com.skydive.mobile.core.model.DeviceDriver
 import com.skydive.mobile.core.model.ExecutionMode
-import com.skydive.mobile.core.model.ScreenFingerprint
+import com.skydive.mobile.core.model.OpenCodeGoModels
 import com.skydive.mobile.core.model.ScreenSnapshot
 import com.skydive.mobile.core.model.SessionSnapshot
 import com.skydive.mobile.core.model.SixClockMetrics
 import com.skydive.mobile.core.model.StepLogEntry
 import com.skydive.mobile.core.model.UiAction
+import com.skydive.mobile.core.model.UiNode
 import com.skydive.mobile.core.model.UiRect
+import com.skydive.mobile.core.perception.AccessibilityTraversalGuard
 import com.skydive.mobile.core.router.LocalCommandRouter
 import com.skydive.mobile.core.router.LocalRouteMatch
 import com.skydive.mobile.core.router.SafetyDecision
 import com.skydive.mobile.core.router.SafetyGate
+import com.skydive.mobile.core.safety.PiiRedactor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -35,9 +40,15 @@ import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Single-owner pure-Kotlin state controller coordinating observation, Tier-0 local fast-path,
- * Tier-1 autonomous multi-step agent loop with reflection & stuck-loop guards,
- * structural safety gates, confirmation-resume continuation, Dry-Run/Guide/Act execution,
- * Hard Stop, and Six-Clock telemetry.
+ * and Tier-1 guarded autonomous multi-step loop (up to [MAX_AUTONOMOUS_STEPS] steps):
+ * - Tree-first perception with on-demand blind-spot vision capture.
+ * - Mandatory on-device [PiiRedactor] before every cloud call & visual mask.
+ * - SHA-256 [StructuralUiSettle] + 1350ms stale re-observe + [MutatingActionIdempotencyLock] (`H06`).
+ * - Guarded 2-action micro-batching protected by [MidBatchGuard] (`H01`).
+ * - Live [TargetResolver] node snapping.
+ * - [FailureStreakBreaker] strategy switch & frontier VLM + vision escalation.
+ * - Structured [InfoPool] working memory & resumable `AskUser`.
+ * - Immediate in-flight voice steering via [steer] + [CloudPlanner.cancelActiveRequest].
  */
 class AgentSessionController(
     private val driver: DeviceDriver,
@@ -47,11 +58,19 @@ class AgentSessionController(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val isOwnPackageAllowed: () -> Boolean = { false },
+    private val piiRedactor: PiiRedactor = PiiRedactor(),
+    private val structuralUiSettle: StructuralUiSettle = StructuralUiSettle(),
+    private val targetResolver: TargetResolver = TargetResolver(),
+    private val idempotencyLock: MutatingActionIdempotencyLock = MutatingActionIdempotencyLock(clockMs = clockMs),
+    private val failureStreakBreaker: FailureStreakBreaker = FailureStreakBreaker(),
+    val infoPool: InfoPool = InfoPool(),
+    private val staleReobserveDelayMs: Long = STALE_REOBSERVE_DELAY_MS,
 ) {
     private val _snapshot = MutableStateFlow(SessionSnapshot())
     val snapshot: StateFlow<SessionSnapshot> = _snapshot.asStateFlow()
 
     private val pipelineMutex = Mutex()
+    private val controlLock = Any()
     private val generationCounter = AtomicLong(0L)
     private val stepIdCounter = AtomicLong(0L)
 
@@ -59,6 +78,7 @@ class AgentSessionController(
     private var activeJob: Job? = null
 
     private val pendingConfirmContext = AtomicReference<PendingConfirmContext?>(null)
+    private val pendingAskUserMeta = AtomicReference<PendingAskUserMeta?>(null)
 
     private val recentHistory = ArrayDeque<String>()
     private var totalSessionCostUsd: Double = 0.0
@@ -103,10 +123,14 @@ class AgentSessionController(
     }
 
     fun startListeningSession(caption: String = "Listening...") {
-        generationCounter.incrementAndGet()
-        activeJob?.cancel()
-        activeJob = null
-        pendingConfirmContext.set(null)
+        synchronized(controlLock) {
+            generationCounter.incrementAndGet()
+            pendingConfirmContext.set(null)
+            activeJob?.cancel()
+            activeJob = null
+        }
+        cloudPlanner.cancelActiveRequest()
+        // Preserve infoPool.pendingAskUser so voice answers to AskUser resume the original goal!
         driver.abortAllGestures()
         clearGoalAndSetState(
             AgentState.Listening(
@@ -141,44 +165,120 @@ class AgentSessionController(
     }
 
     fun collapseToIdle() {
-        generationCounter.incrementAndGet()
-        activeJob?.cancel()
-        activeJob = null
-        pendingConfirmContext.set(null)
+        synchronized(controlLock) {
+            generationCounter.incrementAndGet()
+            pendingConfirmContext.set(null)
+            pendingAskUserMeta.set(null)
+            activeJob?.cancel()
+            activeJob = null
+        }
+        cloudPlanner.cancelActiveRequest()
+        infoPool.reset()
+        failureStreakBreaker.reset()
         driver.clearOverlays()
         clearGoalAndSetState(AgentState.Idle)
     }
 
     fun hardStop(reason: String = "Stopped by user") {
-        generationCounter.incrementAndGet()
-        activeJob?.cancel()
-        activeJob = null
-        pendingConfirmContext.set(null)
+        synchronized(controlLock) {
+            generationCounter.incrementAndGet()
+            pendingConfirmContext.set(null)
+            pendingAskUserMeta.set(null)
+            activeJob?.cancel()
+            activeJob = null
+        }
+        cloudPlanner.cancelActiveRequest()
+        infoPool.reset()
+        failureStreakBreaker.reset()
+        idempotencyLock.reset()
         driver.abortAllGestures()
         driver.clearOverlays()
         clearGoalAndSetState(AgentState.UserOverride(reason))
     }
 
     fun handleSecureScreen(packageName: String, reason: String) {
-        generationCounter.incrementAndGet()
-        activeJob?.cancel()
-        activeJob = null
-        pendingConfirmContext.set(null)
+        synchronized(controlLock) {
+            generationCounter.incrementAndGet()
+            pendingConfirmContext.set(null)
+            pendingAskUserMeta.set(null)
+            activeJob?.cancel()
+            activeJob = null
+        }
+        cloudPlanner.cancelActiveRequest()
+        infoPool.reset()
+        failureStreakBreaker.reset()
         driver.clearOverlays()
         clearGoalAndSetState(AgentState.SecurePaused(packageName, reason))
     }
 
     fun cancelPendingConfirm() {
-        pendingConfirmContext.set(null)
+        synchronized(controlLock) {
+            generationCounter.incrementAndGet()
+            pendingConfirmContext.set(null)
+            activeJob?.cancel()
+            activeJob = null
+        }
         driver.clearOverlays()
         driver.speakFeedback("Cancelled.")
         clearGoalAndSetState(AgentState.Listening("Action cancelled", isMicActive = false))
     }
 
     /**
+     * Smoothly redirects an active in-flight goal by cancelling any pending OkHttp call,
+     * aborting active gestures, preserving prior working notes, and launching the new instruction.
+     */
+    fun steer(
+        newInstruction: String,
+        allowOwnPackage: Boolean = false,
+        modeOverride: ExecutionMode? = null,
+    ): Job {
+        val trimmed = newInstruction.trim()
+        if (trimmed.isEmpty()) {
+            return Job().apply { complete() }
+        }
+        if (isImmediateStopCommand(trimmed)) {
+            hardStop("User said '$trimmed'")
+            return Job().apply { complete() }
+        }
+
+        val previousGoal = _snapshot.value.activeGoal
+            ?: infoPool.goal.takeIf { it.isNotBlank() }
+
+        cloudPlanner.cancelActiveRequest()
+        driver.abortAllGestures()
+        val job = synchronized(controlLock) {
+            val expectedGen = generationCounter.incrementAndGet()
+            pendingConfirmContext.set(null)
+            pendingAskUserMeta.set(null)
+            infoPool.clearPendingAskUser()
+            activeJob?.cancel()
+
+            val newJob = scope.launch(start = CoroutineStart.LAZY) {
+                pipelineMutex.withLock {
+                    if (expectedGen != generationCounter.get()) return@withLock
+                    processUserCommandLocked(
+                        expectedGen = expectedGen,
+                        command = trimmed,
+                        allowOwnPackage = allowOwnPackage,
+                        modeOverride = modeOverride,
+                        steeredFromGoal = previousGoal,
+                    )
+                }
+            }
+            activeJob = newJob
+            newJob
+        }
+        job.start()
+        return job
+    }
+
+    /**
      * Submits a natural-language command through the serialized pipeline:
-     * Step 0 Observe -> Secure Guard -> Tier-0 Single-Step Local Fast-Path (<20ms, $0)
-     * OR Tier-1 Autonomous Multi-Step Goal Loop (Observe -> Plan -> Safety Gate -> Act -> Settle -> Reflect).
+     * - Immediate stop-word bypass
+     * - Smooth in-flight steering if a run is currently active (Thinking / Acting)
+     * - Resumable `AskUser` continuation if awaiting a clarifying answer
+     * - Step 0 Observe -> Secure Guard -> Tier-0 Single-Step Local Fast-Path (<20ms, $0)
+     * - OR Tier-1 Guarded Autonomous Multi-Step Goal Loop
      */
     fun submitUserCommand(
         command: String,
@@ -190,24 +290,41 @@ class AgentSessionController(
             return Job().apply { complete() }
         }
 
-        // Immediate out-of-band hard stop bypasses queue and snapshot latency.
-        val normalizedStop = trimmed
-            .lowercase(Locale.ROOT)
-            .replace(TRAILING_PUNCTUATION_REGEX, "")
-            .trim()
-        if (normalizedStop in IMMEDIATE_STOP_WORDS) {
+        if (isImmediateStopCommand(trimmed)) {
             hardStop("User said '$trimmed'")
             return Job().apply { complete() }
         }
 
-        generationCounter.incrementAndGet()
-        activeJob?.cancel()
-        val job = scope.launch {
-            pipelineMutex.withLock {
-                processUserCommandLocked(trimmed, allowOwnPackage, modeOverride)
-            }
+        // Smooth in-flight steering when a new instruction arrives while actively thinking or acting.
+        val shouldSteer = synchronized(controlLock) {
+            val currentState = _snapshot.value.state
+            activeJob?.isActive == true && (currentState is AgentState.Thinking || currentState is AgentState.Acting)
         }
-        activeJob = job
+        if (shouldSteer) {
+            return steer(trimmed, allowOwnPackage, modeOverride)
+        }
+
+        cloudPlanner.cancelActiveRequest()
+        val job = synchronized(controlLock) {
+            val expectedGen = generationCounter.incrementAndGet()
+            pendingConfirmContext.set(null)
+            activeJob?.cancel()
+            val newJob = scope.launch(start = CoroutineStart.LAZY) {
+                pipelineMutex.withLock {
+                    if (expectedGen != generationCounter.get()) return@withLock
+                    processUserCommandLocked(
+                        expectedGen = expectedGen,
+                        command = trimmed,
+                        allowOwnPackage = allowOwnPackage,
+                        modeOverride = modeOverride,
+                        steeredFromGoal = null,
+                    )
+                }
+            }
+            activeJob = newJob
+            newJob
+        }
+        job.start()
         return job
     }
 
@@ -216,189 +333,258 @@ class AgentSessionController(
      * If paused mid-goal in a multi-step loop, settles UI and resumes the loop from stepIndex + 1.
      */
     fun approvePendingConfirm(overrideAction: UiAction? = null): Job {
-        // Atomically claim pending confirmation to prevent double-approval races.
-        val ctx = pendingConfirmContext.getAndSet(null) ?: return Job().apply { complete() }
-        activeJob?.cancel()
-        val job = scope.launch {
-            pipelineMutex.withLock {
-                val actualAction = overrideAction ?: ctx.request.pendingAction
+        val job = synchronized(controlLock) {
+            // Atomically claim pending confirmation under controlLock to prevent double-approval & stop races.
+            val ctx = pendingConfirmContext.getAndSet(null) ?: return Job().apply { complete() }
+            val expectedGen = generationCounter.incrementAndGet()
+            activeJob?.cancel()
+            val newJob = scope.launch(start = CoroutineStart.LAZY) {
+                pipelineMutex.withLock {
+                    if (expectedGen != generationCounter.get()) return@withLock
+                    val gen = expectedGen
+                    val actualAction = overrideAction ?: ctx.request.pendingAction
 
-                if (!safetyGate.validateApprovalScope(ctx.request.pendingAction, actualAction)) {
-                    val msg = "Blocked action that did not match the approved target."
-                    driver.speakFeedback(msg)
-                    recordStepAndMetrics(
-                        command = ctx.command,
-                        routeBadge = "${ctx.routeBadge}·SCOPE_BLOCK",
-                        summary = msg,
-                        t0Ms = ctx.t0Ms,
-                        t1Ms = ctx.t1Ms,
-                        t2Ms = ctx.t2Ms,
-                        t3Ms = ctx.t3Ms,
-                        t4Ms = 0L,
-                        t5Ms = 0L,
-                        costUsd = ctx.costUsd,
-                        succeeded = false,
-                    )
-                    clearGoalAndSetState(AgentState.Listening(msg, isMicActive = false))
-                    return@withLock
-                }
-
-                // Shift goalStartedMs forward by paused time so reading the card never eats the 60s budget.
-                val pausedDurationMs = (clockMs() - ctx.pausedAtMs).coerceAtLeast(0L)
-                val adjustedGoalStartedMs = ctx.goalStartedMs + pausedDurationMs
-
-                val gen = generationCounter.incrementAndGet()
-                val displayStep = if (ctx.isMultiStep) ctx.stepIndex else (_snapshot.value.steps.size + 1)
-                val displayMax = if (ctx.isMultiStep) ctx.maxSteps else 1
-                _snapshot.update {
-                    it.copy(
-                        activeGoal = if (ctx.isMultiStep) ctx.goal else null,
-                        currentStepIndex = if (ctx.isMultiStep) ctx.stepIndex else 0,
-                        maxSteps = if (ctx.isMultiStep) ctx.maxSteps else 0,
-                        state = AgentState.Acting(actualAction.intentReason, displayStep, gen, displayMax),
-                    )
-                }
-
-                val t4Start = clockMs()
-                val result = try {
-                    driver.executeAction(
-                        action = actualAction,
-                        userConfirmed = true,
-                        biometricVerified = ctx.request.requiresBiometric,
-                    )
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (t: Throwable) {
-                    if (gen == generationCounter.get()) {
-                        recoverFromError(
+                    if (!safetyGate.validateApprovalScope(ctx.request.pendingAction, actualAction)) {
+                        val msg = "Blocked action that did not match the approved target."
+                        driver.speakFeedback(msg)
+                        recordStepAndMetrics(
                             command = ctx.command,
-                            routeBadge = "${ctx.routeBadge}·CONFIRMED",
-                            throwable = t,
+                            routeBadge = "${ctx.routeBadge}·SCOPE_BLOCK",
+                            summary = msg,
                             t0Ms = ctx.t0Ms,
                             t1Ms = ctx.t1Ms,
                             t2Ms = ctx.t2Ms,
                             t3Ms = ctx.t3Ms,
+                            t4Ms = 0L,
+                            t5Ms = 0L,
                             costUsd = ctx.costUsd,
+                            succeeded = false,
+                        )
+                        clearGoalAndSetState(AgentState.Listening(msg, isMicActive = false))
+                        return@withLock
+                    }
+
+                    // Explicit confirmation releases any existing idempotency cooldown for this target.
+                    val sig = actionSignature(actualAction)
+                    val targetKey = ctx.targetKey.ifBlank { sig }
+                    val mutCategory = MutatingActionIdempotencyLock.classifyMutatingAction(
+                        action = actualAction,
+                        targetLabel = ctx.targetLabel,
+                    )
+                    if (mutCategory != null) {
+                        idempotencyLock.releaseOnExplicitConfirm(ctx.packageName, targetKey, sig)
+                    }
+
+                    // Shift goalStartedMs forward by paused time so reading the card never eats the wall-clock budget.
+                    val pausedDurationMs = (clockMs() - ctx.pausedAtMs).coerceAtLeast(0L)
+                    val adjustedGoalStartedMs = ctx.goalStartedMs + pausedDurationMs
+
+                    val displayStep = if (ctx.isMultiStep) ctx.stepIndex else (_snapshot.value.steps.size + 1)
+                    val displayMax = if (ctx.isMultiStep) ctx.maxSteps else 1
+                    _snapshot.update {
+                        it.copy(
+                            activeGoal = if (ctx.isMultiStep) ctx.goal else null,
+                            currentStepIndex = if (ctx.isMultiStep) ctx.stepIndex else 0,
+                            maxSteps = if (ctx.isMultiStep) ctx.maxSteps else 0,
+                            state = AgentState.Acting(actualAction.intentReason, displayStep, gen, displayMax),
                         )
                     }
-                    return@withLock
-                }
-                val t4Ms = if (result.dispatchMs > 0L) result.dispatchMs else (clockMs() - t4Start).coerceAtLeast(0L)
 
-                if (gen != generationCounter.get()) return@withLock
-                if (result.interruptedByUser) {
-                    hardStop("Interrupted by user")
-                    return@withLock
-                }
+                    val t4Start = clockMs()
+                    val result = try {
+                        driver.executeAction(
+                            action = actualAction,
+                            userConfirmed = true,
+                            biometricVerified = ctx.request.requiresBiometric,
+                        )
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        if (gen == generationCounter.get()) {
+                            recoverFromError(
+                                command = ctx.command,
+                                routeBadge = "${ctx.routeBadge}·CONFIRMED",
+                                throwable = t,
+                                t0Ms = ctx.t0Ms,
+                                t1Ms = ctx.t1Ms,
+                                t2Ms = ctx.t2Ms,
+                                t3Ms = ctx.t3Ms,
+                                costUsd = ctx.costUsd,
+                            )
+                        }
+                        return@withLock
+                    }
+                    val t4Ms = if (result.dispatchMs > 0L) result.dispatchMs else (clockMs() - t4Start).coerceAtLeast(0L)
 
-                try {
-                    driver.waitForUiSettle(actualAction)
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: Throwable) {
-                    // Best-effort UI settle.
-                }
-                if (gen != generationCounter.get()) return@withLock
+                    if (gen != generationCounter.get()) return@withLock
+                    if (result.interruptedByUser) {
+                        hardStop("Interrupted by user")
+                        return@withLock
+                    }
 
-                val feedback = result.message.ifBlank { actualAction.intentReason }
-                val t5Start = clockMs()
-                if (!ctx.isMultiStep && feedback.isNotBlank()) {
-                    driver.speakFeedback(feedback)
-                }
-                val t5Ms = (clockMs() - t5Start).coerceAtLeast(0L)
+                    // Arm H06 idempotency lock immediately after confirmed mutating execution succeeds!
+                    if (mutCategory != null && result.succeeded && ctx.beforeDigest != null) {
+                        idempotencyLock.recordAccepted(
+                            packageName = ctx.packageName,
+                            targetUidOrLabel = targetKey,
+                            actionSignature = sig,
+                            preActionDigest = ctx.beforeDigest,
+                            category = mutCategory,
+                            nowMs = clockMs(),
+                        )
+                    }
 
-                recordHistory("${ctx.command} -> ${actualAction.intentReason} (${if (result.succeeded) "ok" else "failed"})")
-                recordStepAndMetrics(
-                    command = ctx.command,
-                    routeBadge = "${ctx.routeBadge}·CONFIRMED",
-                    summary = feedback,
-                    t0Ms = ctx.t0Ms,
-                    t1Ms = ctx.t1Ms,
-                    t2Ms = ctx.t2Ms,
-                    t3Ms = ctx.t3Ms,
-                    t4Ms = t4Ms,
-                    t5Ms = t5Ms,
-                    costUsd = ctx.costUsd,
-                    succeeded = result.succeeded,
-                )
-
-                if (!ctx.isMultiStep) {
-                    clearGoalAndSetState(AgentState.Listening(feedback, isMicActive = false))
-                    return@withLock
-                }
-
-                // Multi-step continuation: inspect settled screen and resume from stepIndex + 1.
-                val updatedHistory = ctx.goalHistory.toMutableList()
-                updatedHistory.add(
-                    "Step ${ctx.stepIndex}: ${actualAction.intentReason} (confirmed, ${if (result.succeeded) "ok" else "failed"})",
-                )
-
-                var nextNoOpCount = ctx.consecutiveNoOpCount
-                var nextReflectionHint: String? = null
-                val visitedStateActions = ctx.visitedStateActions.toMutableSet()
-                val sig = actionSignature(actualAction)
-                if (ctx.beforeFingerprint != null) {
-                    visitedStateActions.add(ctx.beforeFingerprint to sig)
-                    val afterScreen = try {
-                        driver.captureSnapshot(includeScreenshot = false)
+                    try {
+                        driver.waitForUiSettle(actualAction)
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (_: Throwable) {
-                        null
+                        // Best-effort UI settle.
                     }
                     if (gen != generationCounter.get()) return@withLock
-                    if (afterScreen != null && afterScreen.fingerprint() == ctx.beforeFingerprint) {
-                        nextNoOpCount++
-                        if (nextNoOpCount >= MAX_CONSECUTIVE_NO_OPS) {
-                            val stuckMsg = STUCK_LOOP_MESSAGE
-                            driver.speakFeedback(stuckMsg)
-                            clearGoalAndSetState(AgentState.Listening(stuckMsg, isMicActive = false))
-                            return@withLock
-                        }
-                        nextReflectionHint = buildNoOpReflectionHint(ctx.stepIndex, actualAction.intentReason, result.succeeded)
-                    } else if (afterScreen != null) {
-                        nextNoOpCount = 0
-                        nextReflectionHint = null
-                    }
-                }
 
-                if (ctx.stepIndex >= ctx.maxSteps) {
-                    if (feedback.isNotBlank()) {
+                    val feedback = result.message.ifBlank { actualAction.intentReason }
+                    val t5Start = clockMs()
+                    if (!ctx.isMultiStep && feedback.isNotBlank()) {
                         driver.speakFeedback(feedback)
                     }
-                    clearGoalAndSetState(AgentState.Listening(feedback, isMicActive = false))
-                    return@withLock
-                }
+                    val t5Ms = (clockMs() - t5Start).coerceAtLeast(0L)
 
-                runMultiStepGoalLoop(
-                    goal = ctx.goal,
-                    mode = ctx.modeOverride ?: _snapshot.value.mode,
-                    modeOverride = ctx.modeOverride,
-                    allowOwnPackage = ctx.allowOwnPackage,
-                    gen = gen,
-                    startStepIndex = ctx.stepIndex + 1,
-                    maxSteps = ctx.maxSteps,
-                    goalStartedMs = adjustedGoalStartedMs,
-                    goalHistory = updatedHistory,
-                    initialNoOpCount = nextNoOpCount,
-                    initialReflectionHint = nextReflectionHint,
-                    visitedStateActions = visitedStateActions,
-                )
+                    recordHistory("${ctx.command} -> ${actualAction.intentReason} (${if (result.succeeded) "ok" else "failed"})")
+                    recordStepAndMetrics(
+                        command = ctx.command,
+                        routeBadge = "${ctx.routeBadge}·CONFIRMED",
+                        summary = feedback,
+                        t0Ms = ctx.t0Ms,
+                        t1Ms = ctx.t1Ms,
+                        t2Ms = ctx.t2Ms,
+                        t3Ms = ctx.t3Ms,
+                        t4Ms = t4Ms,
+                        t5Ms = t5Ms,
+                        costUsd = ctx.costUsd,
+                        succeeded = result.succeeded,
+                    )
+
+                    if (!ctx.isMultiStep) {
+                        clearGoalAndSetState(AgentState.Listening(feedback, isMicActive = false))
+                        return@withLock
+                    }
+
+                    // Multi-step continuation: inspect settled screen (with structural digest) and resume from stepIndex + 1.
+                    val updatedHistory = ctx.goalHistory.toMutableList()
+                    val outcomeTag = if (result.succeeded) "confirmed, ok" else "confirmed, failed"
+                    updatedHistory.add("Step ${ctx.stepIndex}: ${actualAction.intentReason} ($outcomeTag)")
+                    infoPool.recordStep(
+                        stepIndex = ctx.stepIndex,
+                        actionSummary = actualAction.intentReason,
+                        outcome = outcomeTag,
+                        packageName = ctx.packageName,
+                    )
+
+                    var nextNoOpCount = ctx.consecutiveNoOpCount
+                    var nextReflectionHint: String? = null
+                    val visitedStateActions = ctx.visitedStateActions.toMutableSet()
+                    if (ctx.beforeDigest != null) {
+                        visitedStateActions.add(ctx.beforeDigest to sig)
+                        val (afterScreen, afterDigest) = observePostActionWithStaleReobserve(ctx.beforeDigest, gen)
+                        if (gen != generationCounter.get()) return@withLock
+                        if (afterScreen != null && afterDigest == ctx.beforeDigest) {
+                            nextNoOpCount++
+                            if (nextNoOpCount >= MAX_CONSECUTIVE_NO_OPS) {
+                                val stuckMsg = STUCK_LOOP_MESSAGE
+                                driver.speakFeedback(stuckMsg)
+                                clearGoalAndSetState(AgentState.Listening(stuckMsg, isMicActive = false))
+                                return@withLock
+                            }
+                            nextReflectionHint = buildNoOpReflectionHint(ctx.stepIndex, actualAction.intentReason, result.succeeded)
+                        } else if (afterScreen != null) {
+                            nextNoOpCount = 0
+                            nextReflectionHint = null
+                            failureStreakBreaker.recordOutcome(toolNameForAction(actualAction), "", succeeded = true)
+                        }
+                    }
+
+                    if (ctx.stepIndex >= ctx.maxSteps) {
+                        if (feedback.isNotBlank()) {
+                            driver.speakFeedback(feedback)
+                        }
+                        clearGoalAndSetState(AgentState.Listening(feedback, isMicActive = false))
+                        return@withLock
+                    }
+
+                    runMultiStepGoalLoop(
+                        goal = ctx.goal,
+                        mode = ctx.modeOverride ?: _snapshot.value.mode,
+                        modeOverride = ctx.modeOverride,
+                        allowOwnPackage = ctx.allowOwnPackage,
+                        gen = gen,
+                        startStepIndex = ctx.stepIndex + 1,
+                        maxSteps = ctx.maxSteps,
+                        goalStartedMs = adjustedGoalStartedMs,
+                        goalHistory = updatedHistory,
+                        initialNoOpCount = nextNoOpCount,
+                        initialReflectionHint = nextReflectionHint,
+                        visitedStateActions = visitedStateActions,
+                    )
+                }
             }
+            activeJob = newJob
+            newJob
         }
-        activeJob = job
+        job.start()
         return job
     }
 
     private suspend fun processUserCommandLocked(
+        expectedGen: Long,
         command: String,
         allowOwnPackage: Boolean,
         modeOverride: ExecutionMode?,
+        steeredFromGoal: String?,
     ) {
-        val gen = generationCounter.incrementAndGet()
+        val gen = expectedGen
+        if (gen != generationCounter.get()) return
         pendingConfirmContext.set(null)
         driver.clearOverlays()
         val mode = modeOverride ?: _snapshot.value.mode
+
+        // Resumable AskUser: clear on steer; otherwise consume only if still within TTL.
+        if (steeredFromGoal != null) {
+            infoPool.clearPendingAskUser()
+            pendingAskUserMeta.set(null)
+        } else {
+            val now = clockMs()
+            val freshPending = infoPool.consumePendingAskUserIfFresh(nowMs = now)
+            val meta = pendingAskUserMeta.getAndSet(null)
+            if (freshPending != null) {
+                val resumed = infoPool.resumeFromUserAnswer(freshPending, command)
+                val pausedMs = if (meta != null) (now - meta.pausedAtMs).coerceAtLeast(0L) else 0L
+                val adjustedStartedMs = if (meta != null) meta.goalStartedMs + pausedMs else now
+                val resumedHistory = (meta?.goalHistory ?: emptyList()).toMutableList()
+                resumedHistory.add("User answered '${resumed.question}': ${resumed.userAnswer}")
+                val effectiveMode = modeOverride ?: meta?.modeOverride ?: mode
+                val effectiveAllowOwn = allowOwnPackage || (meta?.allowOwnPackage == true)
+                val maxSteps = meta?.maxSteps ?: MAX_AUTONOMOUS_STEPS
+                val nextStep = (resumed.resumedFromStepIndex + 1).coerceAtMost(maxSteps)
+
+                refreshInstalledAppCatalog()
+                runMultiStepGoalLoop(
+                    goal = resumed.restoredGoal.ifBlank { command },
+                    mode = effectiveMode,
+                    modeOverride = modeOverride ?: meta?.modeOverride,
+                    allowOwnPackage = effectiveAllowOwn,
+                    gen = gen,
+                    startStepIndex = nextStep,
+                    maxSteps = maxSteps,
+                    goalStartedMs = adjustedStartedMs,
+                    goalHistory = resumedHistory,
+                    initialNoOpCount = 0,
+                    initialReflectionHint = "User answered '${resumed.question}' with: '${resumed.userAnswer}'. Continue toward the original goal.",
+                    visitedStateActions = mutableSetOf(),
+                )
+                return
+            }
+        }
 
         _snapshot.update {
             it.copy(
@@ -453,7 +639,17 @@ class AgentSessionController(
             return
         }
 
-        // Tier 1: Autonomous Multi-Step Goal Loop.
+        // Initialize InfoPool & reset FailureStreakBreaker for the new autonomous goal.
+        val priorNotes = if (steeredFromGoal != null) infoPool.importantNotes else emptyList()
+        infoPool.startTask(command)
+        priorNotes.forEach { infoPool.addNote(it) }
+        if (steeredFromGoal != null) {
+            infoPool.addNote("Redirected mid-task from '$steeredFromGoal' to '$command'")
+        }
+        refreshInstalledAppCatalog()
+        failureStreakBreaker.reset()
+
+        // Tier 1: Guarded Autonomous Multi-Step Goal Loop.
         runMultiStepGoalLoop(
             goal = command,
             mode = mode,
@@ -461,13 +657,26 @@ class AgentSessionController(
             allowOwnPackage = allowOwnPackage,
             gen = gen,
             startStepIndex = 1,
-            maxSteps = MAX_STEPS,
+            maxSteps = MAX_AUTONOMOUS_STEPS,
             goalStartedMs = clockMs(),
             goalHistory = mutableListOf(),
             initialNoOpCount = 0,
-            initialReflectionHint = null,
+            initialReflectionHint = if (steeredFromGoal != null) {
+                "User steered mid-task from '$steeredFromGoal' to '$command'. Adapt immediately."
+            } else {
+                null
+            },
             visitedStateActions = mutableSetOf(),
         )
+    }
+
+    private fun refreshInstalledAppCatalog() {
+        val apps = runCatching { driver.listTopAppNames(MAX_CATALOG_APPS) }.getOrDefault(emptyList())
+        if (apps.isNotEmpty()) {
+            infoPool.setInstalledAppCatalog(
+                apps.map { name -> AppCatalogEntry(appName = name, packageName = "") },
+            )
+        }
     }
 
     private suspend fun executeSingleStepLocalMatch(
@@ -553,6 +762,9 @@ class AgentSessionController(
 
             is SafetyDecision.RequireConfirm -> {
                 val now = clockMs()
+                val targetNode = resolveNodeForAction(effectiveAction, screen)
+                val targetLabel = resolveTargetLabel(effectiveAction, targetNode)
+                val targetKey = resolveTargetKey(effectiveAction, targetNode)
                 pendingConfirmContext.set(
                     PendingConfirmContext(
                         request = decision.request,
@@ -573,7 +785,10 @@ class AgentSessionController(
                         modeOverride = modeOverride,
                         goalStartedMs = now,
                         pausedAtMs = now,
-                        beforeFingerprint = screen.fingerprint(),
+                        beforeDigest = structuralUiSettle.structuralDigest(screen),
+                        packageName = screen.packageName,
+                        targetKey = targetKey,
+                        targetLabel = targetLabel,
                         consecutiveNoOpCount = 0,
                         visitedStateActions = emptySet(),
                     ),
@@ -611,11 +826,14 @@ class AgentSessionController(
         goalHistory: MutableList<String>,
         initialNoOpCount: Int,
         initialReflectionHint: String?,
-        visitedStateActions: MutableSet<Pair<ScreenFingerprint, String>>,
+        visitedStateActions: MutableSet<Pair<String, String>>,
     ) {
         var consecutiveNoOpCount = initialNoOpCount
         var selfClickRetryCount = 0
         var reflectionHint: String? = initialReflectionHint
+        var failureStreakDirective: String? = null
+        var escalatedModelId: String? = null
+        var explicitVisionRequested = false
 
         for (stepIndex in startStepIndex..maxSteps) {
             if (gen != generationCounter.get()) return
@@ -628,7 +846,7 @@ class AgentSessionController(
                 return
             }
 
-            val activeModel = _snapshot.value.activeModelId
+            val activeModel = escalatedModelId ?: _snapshot.value.activeModelId
             _snapshot.update {
                 it.copy(
                     activeGoal = goal,
@@ -643,10 +861,10 @@ class AgentSessionController(
                 )
             }
 
-            // Observe screen with screenshot for multimodal Set-of-Mark vision planning.
+            // Tree-first observation: lightweight multi-window accessibility hierarchy only.
             val t0Start = clockMs()
-            val screen = try {
-                driver.captureSnapshot(includeScreenshot = true)
+            val rawScreen = try {
+                driver.captureSnapshot(includeScreenshot = false)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
@@ -661,27 +879,64 @@ class AgentSessionController(
                 }
                 return
             }
-            val t0Ms = (clockMs() - t0Start).coerceAtLeast(0L)
             if (gen != generationCounter.get()) return
 
-            // Re-verify secure screen on captured frame (e.g., FLAG_SECURE black frame luma < 2.0).
-            safetyGate.checkSecureScreen(screen)?.let { pause ->
+            // Verify secure screen BEFORE PII redaction or any visual capture / cloud call.
+            safetyGate.checkSecureScreen(rawScreen)?.let { pause ->
                 driver.clearOverlays()
                 clearGoalAndSetState(AgentState.SecurePaused(pause.packageName, pause.reason))
                 return
             }
 
-            val beforeFingerprint = screen.fingerprint()
+            // Mandatory on-device PII redaction before cloud prompt or visual capture.
+            val redacted = piiRedactor.redact(rawScreen)
 
-            val plan = try {
-                cloudPlanner.planNextAction(
+            // Trigger on-demand vision ONLY on genuine blind spots or escalation.
+            val currentStreak = maxOf(failureStreakBreaker.currentStreak(), failureStreakBreaker.totalFailureStreak())
+            val blindSpotReason = detectVisualBlindSpot(
+                snapshot = redacted.snapshot,
+                failureStreak = currentStreak,
+                explicitVisionRequested = explicitVisionRequested,
+            )
+            val combinedRedactionRects = (redacted.redactionRects + rawScreen.piiRedactionRects).distinct()
+            val visualJpeg = if (blindSpotReason != null) {
+                try {
+                    driver.captureOnDemandVisual(redacted.snapshot, combinedRedactionRects)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
+            } else {
+                null
+            }
+            val t0Ms = (clockMs() - t0Start).coerceAtLeast(0L)
+            if (gen != generationCounter.get()) return
+
+            val cloudSnapshot = redacted.snapshot.copy(
+                jpegBytes = visualJpeg?.takeIf { it.isNotEmpty() },
+            )
+            val beforeDigest = structuralUiSettle.structuralDigest(rawScreen)
+
+            val installedApps = infoPool.installedAppCatalog.map { it.appName }
+            val planContext = CloudPlanContext(
+                infoPoolBlock = infoPool.toPromptBlock(),
+                installedApps = installedApps,
+                failureStreakDirective = failureStreakDirective,
+                preferredModelId = escalatedModelId,
+                visionRequested = blindSpotReason != null,
+            )
+
+            val planBatch = try {
+                cloudPlanner.planNextActions(
                     userCommand = goal,
-                    snapshot = screen,
+                    snapshot = cloudSnapshot,
                     mode = mode,
                     history = goalHistory.toList(),
                     stepIndex = stepIndex,
                     maxSteps = maxSteps,
                     reflectionHint = reflectionHint,
+                    context = planContext,
                 )
             } catch (ce: CancellationException) {
                 throw ce
@@ -698,13 +953,41 @@ class AgentSessionController(
             }
             if (gen != generationCounter.get()) return
 
-            val action = plan.action
-            val routeBadge = "CLOUD:${plan.modelId}"
-            val t1Ms = plan.transportMs
-            val t2Ms = plan.inferenceMs
-            val costUsd = plan.estimatedCostUsd
+            val routeBadge = "CLOUD:${planBatch.modelId}"
+            val t1Ms = planBatch.transportMs
+            val t2Ms = planBatch.inferenceMs
+            val costUsd = planBatch.estimatedCostUsd
 
-            // Handle terminal tools immediately.
+            val actionsQueue = planBatch.actions.ifEmpty { listOf(planBatch.primaryAction) }.toMutableList()
+
+            // Process leading Remember note inline without mutating UI or burning a full step.
+            if (actionsQueue.firstOrNull() is UiAction.Remember) {
+                val rememberAction = actionsQueue.removeAt(0) as UiAction.Remember
+                infoPool.addNote(rememberAction.note)
+                goalHistory.add("Step $stepIndex: Remembered '${rememberAction.note.take(80)}'")
+                recordHistory("$goal -> Remembered: ${rememberAction.note.take(80)}")
+                recordStepAndMetrics(
+                    command = goal,
+                    routeBadge = "$routeBadge·REMEMBER",
+                    summary = "Saved note: ${rememberAction.note.take(80)}",
+                    t0Ms = t0Ms,
+                    t1Ms = t1Ms,
+                    t2Ms = t2Ms,
+                    t3Ms = 0L,
+                    t4Ms = 0L,
+                    t5Ms = 0L,
+                    costUsd = costUsd,
+                    succeeded = true,
+                )
+                if (actionsQueue.isEmpty()) {
+                    continue
+                }
+            }
+
+            val action = actionsQueue[0]
+            val batchSecondAction: UiAction? = actionsQueue.getOrNull(1)
+
+            // Handle terminal and utility actions immediately.
             when (action) {
                 is UiAction.Stop -> {
                     hardStop(action.reason)
@@ -716,6 +999,7 @@ class AgentSessionController(
                     driver.speakFeedback(action.summary)
                     val t5Ms = (clockMs() - t5Start).coerceAtLeast(0L)
                     recordHistory("$goal -> Done: ${action.summary}")
+                    infoPool.recordStep(stepIndex, "FinishTask", action.summary, rawScreen.packageName)
                     recordStepAndMetrics(
                         command = goal,
                         routeBadge = "$routeBadge·DONE",
@@ -734,6 +1018,23 @@ class AgentSessionController(
                 }
 
                 is UiAction.AskUser -> {
+                    val now = clockMs()
+                    infoPool.pauseForUserQuestion(
+                        question = action.question,
+                        stepIndex = stepIndex,
+                        packageName = rawScreen.packageName,
+                        nowMs = now,
+                    )
+                    pendingAskUserMeta.set(
+                        PendingAskUserMeta(
+                            goalHistory = goalHistory.toList(),
+                            allowOwnPackage = allowOwnPackage,
+                            modeOverride = modeOverride,
+                            goalStartedMs = goalStartedMs,
+                            pausedAtMs = now,
+                            maxSteps = maxSteps,
+                        ),
+                    )
                     val t5Start = clockMs()
                     driver.speakFeedback(action.question)
                     val t5Ms = (clockMs() - t5Start).coerceAtLeast(0L)
@@ -790,6 +1091,7 @@ class AgentSessionController(
                     val t4Ms = (clockMs() - t4Start).coerceAtLeast(0L)
 
                     goalHistory.add("Step $stepIndex: ${action.intentReason} (${clampedMs}ms)")
+                    infoPool.recordStep(stepIndex, action.intentReason, "waited ${clampedMs}ms", rawScreen.packageName)
                     recordHistory("$goal -> ${action.intentReason}")
                     recordStepAndMetrics(
                         command = goal,
@@ -805,15 +1107,10 @@ class AgentSessionController(
                         succeeded = true,
                     )
 
-                    val afterWaitScreen = try {
-                        driver.captureSnapshot(includeScreenshot = false)
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (_: Throwable) {
-                        null
-                    }
+                    val afterWaitScreen = captureLightweightOrNull()
                     if (gen != generationCounter.get()) return
-                    if (afterWaitScreen != null && afterWaitScreen.fingerprint() == beforeFingerprint) {
+                    val afterWaitDigest = afterWaitScreen?.let { structuralUiSettle.structuralDigest(it) }
+                    if (afterWaitScreen != null && afterWaitDigest == beforeDigest) {
                         consecutiveNoOpCount++
                         if (consecutiveNoOpCount >= MAX_CONSECUTIVE_NO_OPS) {
                             driver.speakFeedback(STUCK_LOOP_MESSAGE)
@@ -831,18 +1128,21 @@ class AgentSessionController(
                 else -> Unit
             }
 
-            // In GUIDE mode, convert Tap into non-mutating GuideHighlight before safety evaluation.
+            // Live TargetResolver snapping before safety evaluation & actuation.
+            val snappedAction = snapActionToLiveTree(action, rawScreen)
+
+            // In GUIDE mode, convert Tap/ClickNode into non-mutating GuideHighlight before safety evaluation.
             val effectiveAction = if (mode == ExecutionMode.GUIDE) {
-                toGuideHighlightIfPointTarget(action, screen, matchedBounds = null)
+                toGuideHighlightIfPointTarget(snappedAction, rawScreen, matchedBounds = null)
             } else {
-                action
+                snappedAction
             }
 
             val effectiveAllowOwn = allowOwnPackage || isOwnPackageAllowed()
             val t3Start = clockMs()
             val decision = safetyGate.evaluate(
                 action = effectiveAction,
-                snapshot = screen,
+                snapshot = rawScreen,
                 mode = mode,
                 userCommand = goal,
                 allowOwnPackage = effectiveAllowOwn,
@@ -855,7 +1155,7 @@ class AgentSessionController(
                 handleDryRunDecision(
                     decision = decision,
                     effectiveAction = effectiveAction,
-                    screen = screen,
+                    screen = rawScreen,
                     matchedBounds = null,
                     command = goal,
                     routeBadge = routeBadge,
@@ -868,6 +1168,74 @@ class AgentSessionController(
                 return
             }
 
+            // H06 Mutating-Action Idempotency Lock check (after PauseSecure/Block/GUIDE/DRY_RUN):
+            // Prevents duplicate execution OR duplicate confirm spam while a slow backend mutation is still in flight.
+            if (mode == ExecutionMode.ACT &&
+                (decision is SafetyDecision.Allow || decision is SafetyDecision.RequireConfirm) &&
+                effectiveAction !is UiAction.GuideHighlight
+            ) {
+                val targetNode = resolveNodeForAction(effectiveAction, rawScreen)
+                val targetLabel = resolveTargetLabel(effectiveAction, targetNode)
+                val targetKey = resolveTargetKey(effectiveAction, targetNode)
+                val sig = actionSignature(effectiveAction)
+                val mutCategory = MutatingActionIdempotencyLock.classifyMutatingAction(effectiveAction, targetLabel)
+                if (mutCategory != null) {
+                    val lockDecision = idempotencyLock.checkExecution(
+                        packageName = rawScreen.packageName,
+                        targetUidOrLabel = targetKey,
+                        actionSignature = sig,
+                        currentDigest = beforeDigest,
+                        nowMs = clockMs(),
+                    )
+                    if (lockDecision is IdempotencyDecision.Blocked) {
+                        if (!lockDecision.uiUnchanged && decision is SafetyDecision.Allow) {
+                            // Structural digest actually changed on a non-confirm Allow action -> release and allow.
+                            idempotencyLock.releaseOnExplicitConfirm(rawScreen.packageName, targetKey, sig)
+                        } else if (lockDecision.uiUnchanged) {
+                            goalHistory.add("Step $stepIndex: Blocked duplicate ${mutCategory.name} on '$targetKey'")
+                            infoPool.recordStep(
+                                stepIndex = stepIndex,
+                                actionSummary = effectiveAction.intentReason,
+                                outcome = "blocked by idempotency lock",
+                                packageName = rawScreen.packageName,
+                            )
+                            recordStepAndMetrics(
+                                command = goal,
+                                routeBadge = "$routeBadge·IDEMPOTENCY_GUARD",
+                                summary = lockDecision.reason,
+                                t0Ms = t0Ms,
+                                t1Ms = t1Ms,
+                                t2Ms = t2Ms,
+                                t3Ms = t3Ms,
+                                t4Ms = 0L,
+                                t5Ms = 0L,
+                                costUsd = costUsd,
+                                succeeded = false,
+                            )
+                            if (staleReobserveDelayMs > 0L) {
+                                delay(staleReobserveDelayMs)
+                                if (gen != generationCounter.get()) return
+                            }
+                            val reobserved = captureLightweightOrNull()
+                            val reobservedDigest = reobserved?.let { structuralUiSettle.structuralDigest(it) }
+                            if (reobserved != null && reobservedDigest != beforeDigest) {
+                                consecutiveNoOpCount = 0
+                                reflectionHint = "Previous ${mutCategory.name} action completed asynchronously; inspect the updated screen."
+                            } else {
+                                consecutiveNoOpCount++
+                                if (consecutiveNoOpCount >= MAX_CONSECUTIVE_NO_OPS) {
+                                    driver.speakFeedback(lockDecision.reason)
+                                    clearGoalAndSetState(AgentState.Listening(lockDecision.reason, isMicActive = false))
+                                    return
+                                }
+                                reflectionHint = lockDecision.reason
+                            }
+                            continue
+                        }
+                    }
+                }
+            }
+
             when (decision) {
                 is SafetyDecision.PauseSecure -> {
                     driver.clearOverlays()
@@ -878,7 +1246,7 @@ class AgentSessionController(
                 is SafetyDecision.Block -> {
                     val isOwnScreenSelfClick =
                         mode != ExecutionMode.GUIDE &&
-                            screen.packageName.equals(OWN_PACKAGE_NAME, ignoreCase = true) &&
+                            rawScreen.packageName.equals(OWN_PACKAGE_NAME, ignoreCase = true) &&
                             decision.reason.contains("self-click", ignoreCase = true)
 
                     if (isOwnScreenSelfClick &&
@@ -927,6 +1295,9 @@ class AgentSessionController(
                 }
 
                 is SafetyDecision.RequireConfirm -> {
+                    val targetNode = resolveNodeForAction(effectiveAction, rawScreen)
+                    val targetLabel = resolveTargetLabel(effectiveAction, targetNode)
+                    val targetKey = resolveTargetKey(effectiveAction, targetNode)
                     pendingConfirmContext.set(
                         PendingConfirmContext(
                             request = decision.request,
@@ -947,7 +1318,10 @@ class AgentSessionController(
                             modeOverride = modeOverride,
                             goalStartedMs = goalStartedMs,
                             pausedAtMs = clockMs(),
-                            beforeFingerprint = beforeFingerprint,
+                            beforeDigest = beforeDigest,
+                            packageName = rawScreen.packageName,
+                            targetKey = targetKey,
+                            targetLabel = targetLabel,
                             consecutiveNoOpCount = consecutiveNoOpCount,
                             visitedStateActions = visitedStateActions.toSet(),
                         ),
@@ -990,7 +1364,13 @@ class AgentSessionController(
                         return
                     }
 
-                    // ACT mode: execute atomic action, settle UI, and verify visible progress.
+                    // ACT mode: execute atomic action 1, settle UI, and verify visible progress.
+                    val targetNode = resolveNodeForAction(effectiveAction, rawScreen)
+                    val targetLabel = resolveTargetLabel(effectiveAction, targetNode)
+                    val targetKey = resolveTargetKey(effectiveAction, targetNode)
+                    val sig = actionSignature(effectiveAction)
+                    val mutCategory = MutatingActionIdempotencyLock.classifyMutatingAction(effectiveAction, targetLabel)
+
                     if (gen != generationCounter.get()) return
                     _snapshot.update {
                         it.copy(
@@ -1029,6 +1409,18 @@ class AgentSessionController(
                         return
                     }
 
+                    // Record accepted mutating action in H06 idempotency lock immediately.
+                    if (mutCategory != null && result.succeeded) {
+                        idempotencyLock.recordAccepted(
+                            packageName = rawScreen.packageName,
+                            targetUidOrLabel = targetKey,
+                            actionSignature = sig,
+                            preActionDigest = beforeDigest,
+                            category = mutCategory,
+                            nowMs = clockMs(),
+                        )
+                    }
+
                     try {
                         driver.waitForUiSettle(effectiveAction)
                     } catch (ce: CancellationException) {
@@ -1041,6 +1433,7 @@ class AgentSessionController(
                     val stepSummary = effectiveAction.intentReason.ifBlank { result.message }
                     val statusTag = if (result.succeeded) "ok" else "failed: ${result.message}"
                     goalHistory.add("Step $stepIndex: $stepSummary ($statusTag)")
+                    infoPool.recordStep(stepIndex, stepSummary, statusTag, rawScreen.packageName)
                     recordHistory("$goal -> $stepSummary (${if (result.succeeded) "ok" else "failed"})")
                     recordStepAndMetrics(
                         command = goal,
@@ -1056,42 +1449,479 @@ class AgentSessionController(
                         succeeded = result.succeeded,
                     )
 
-                    // Stuck-loop & no-op detection via lightweight post-action fingerprint.
-                    val afterScreen = try {
-                        driver.captureSnapshot(includeScreenshot = false)
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (_: Throwable) {
-                        null
+                    // Guarded 2-action micro-batching (H01 fix): verify MidBatchGuard before step 2!
+                    var batchSecondExecuted = false
+                    var batchSecondSucceeded = result.succeeded
+                    var lastToolName = toolNameForAction(effectiveAction)
+                    var lastActionError = if (result.succeeded) "" else result.message
+
+                    if (batchSecondAction != null && result.succeeded) {
+                        val midBatchScreen = captureLightweightOrNull()
+                        if (gen != generationCounter.get()) return
+
+                        if (midBatchScreen != null) {
+                            safetyGate.checkSecureScreen(midBatchScreen)?.let { pause ->
+                                driver.clearOverlays()
+                                clearGoalAndSetState(AgentState.SecurePaused(pause.packageName, pause.reason))
+                                return
+                            }
+
+                            val expectedUid = resolveExpectedBatchTargetUid(
+                                firstAction = effectiveAction,
+                                secondAction = batchSecondAction,
+                                beforeScreen = rawScreen,
+                            )
+                            val abortReason = MidBatchGuard.shouldAbortBatch(
+                                before = rawScreen,
+                                after = midBatchScreen,
+                                expectedTargetUid = expectedUid,
+                                expectedPackage = rawScreen.packageName,
+                            )
+                            if (abortReason != null) {
+                                val abortMsg = "Mid-batch step 2 aborted: ${abortReason.message}"
+                                goalHistory.add("Step $stepIndex.2: $abortMsg")
+                                infoPool.recordStep(stepIndex, batchSecondAction.intentReason, "batch aborted", midBatchScreen.packageName)
+                                recordStepAndMetrics(
+                                    command = goal,
+                                    routeBadge = "$routeBadge·BATCH_ABORT",
+                                    summary = abortMsg,
+                                    t0Ms = 0L,
+                                    t1Ms = 0L,
+                                    t2Ms = 0L,
+                                    t3Ms = 0L,
+                                    t4Ms = 0L,
+                                    t5Ms = 0L,
+                                    costUsd = 0.0,
+                                    succeeded = false,
+                                )
+                                consecutiveNoOpCount = 0
+                                reflectionHint = "$abortMsg Inspect the new screen before acting."
+                                continue
+                            }
+
+                            // Safe to run step 2 after snapping & safety verification against midBatchScreen!
+                            val snappedSecond = snapActionToLiveTree(batchSecondAction, midBatchScreen)
+                            val secondDecision = safetyGate.evaluate(
+                                action = snappedSecond,
+                                snapshot = midBatchScreen,
+                                mode = mode,
+                                userCommand = goal,
+                                allowOwnPackage = effectiveAllowOwn,
+                            )
+                            when (secondDecision) {
+                                is SafetyDecision.PauseSecure -> {
+                                    driver.clearOverlays()
+                                    clearGoalAndSetState(AgentState.SecurePaused(secondDecision.packageName, secondDecision.reason))
+                                    return
+                                }
+                                is SafetyDecision.RequireConfirm -> {
+                                    val midDigest = structuralUiSettle.structuralDigest(midBatchScreen)
+                                    val secNode = resolveNodeForAction(snappedSecond, midBatchScreen)
+                                    pendingConfirmContext.set(
+                                        PendingConfirmContext(
+                                            request = secondDecision.request,
+                                            command = goal,
+                                            routeBadge = "$routeBadge·BATCH",
+                                            t0Ms = t0Ms,
+                                            t1Ms = t1Ms,
+                                            t2Ms = t2Ms,
+                                            t3Ms = t3Ms,
+                                            costUsd = 0.0,
+                                            generation = gen,
+                                            isMultiStep = true,
+                                            goal = goal,
+                                            stepIndex = stepIndex,
+                                            maxSteps = maxSteps,
+                                            goalHistory = goalHistory.toList(),
+                                            allowOwnPackage = allowOwnPackage,
+                                            modeOverride = modeOverride,
+                                            goalStartedMs = goalStartedMs,
+                                            pausedAtMs = clockMs(),
+                                            beforeDigest = midDigest,
+                                            packageName = midBatchScreen.packageName,
+                                            targetKey = resolveTargetKey(snappedSecond, secNode),
+                                            targetLabel = resolveTargetLabel(snappedSecond, secNode),
+                                            consecutiveNoOpCount = consecutiveNoOpCount,
+                                            visitedStateActions = visitedStateActions.toSet(),
+                                        ),
+                                    )
+                                    _snapshot.update {
+                                        it.copy(
+                                            activeGoal = goal,
+                                            currentStepIndex = stepIndex,
+                                            maxSteps = maxSteps,
+                                            state = AgentState.AwaitingConfirm(secondDecision.request),
+                                        )
+                                    }
+                                    driver.speakFeedback("${secondDecision.request.summaryTitle}. Please confirm.")
+                                    return
+                                }
+                                is SafetyDecision.Block -> {
+                                    goalHistory.add("Step $stepIndex.2: Blocked (${secondDecision.reason})")
+                                    reflectionHint = secondDecision.reason
+                                    continue
+                                }
+                                is SafetyDecision.Allow -> {
+                                    val midDigest = structuralUiSettle.structuralDigest(midBatchScreen)
+                                    val secNode = resolveNodeForAction(snappedSecond, midBatchScreen)
+                                    val secLabel = resolveTargetLabel(snappedSecond, secNode)
+                                    val secKey = resolveTargetKey(snappedSecond, secNode)
+                                    val secSig = actionSignature(snappedSecond)
+                                    val secMutCategory = MutatingActionIdempotencyLock.classifyMutatingAction(snappedSecond, secLabel)
+                                    val secLockDecision = if (secMutCategory != null) {
+                                        idempotencyLock.checkExecution(
+                                            packageName = midBatchScreen.packageName,
+                                            targetUidOrLabel = secKey,
+                                            actionSignature = secSig,
+                                            currentDigest = midDigest,
+                                            nowMs = clockMs(),
+                                        )
+                                    } else {
+                                        IdempotencyDecision.Allow
+                                    }
+                                    if (secLockDecision is IdempotencyDecision.Blocked) {
+                                        if (!secLockDecision.uiUnchanged) {
+                                            idempotencyLock.releaseOnExplicitConfirm(midBatchScreen.packageName, secKey, secSig)
+                                        } else {
+                                            reflectionHint = secLockDecision.reason
+                                            continue
+                                        }
+                                    }
+
+                                    val t4bStart = clockMs()
+                                    val secondResult = try {
+                                        driver.executeAction(snappedSecond)
+                                    } catch (ce: CancellationException) {
+                                        throw ce
+                                    } catch (t: Throwable) {
+                                        if (gen == generationCounter.get()) {
+                                            recoverFromError(
+                                                command = goal,
+                                                routeBadge = "$routeBadge·BATCH",
+                                                throwable = t,
+                                            )
+                                        }
+                                        return
+                                    }
+                                    val t4bMs = if (secondResult.dispatchMs > 0L) secondResult.dispatchMs else (clockMs() - t4bStart).coerceAtLeast(0L)
+                                    if (gen != generationCounter.get()) return
+                                    if (secondResult.interruptedByUser) {
+                                        hardStop("Interrupted by user touch")
+                                        return
+                                    }
+                                    if (secMutCategory != null && secondResult.succeeded) {
+                                        idempotencyLock.recordAccepted(
+                                            packageName = midBatchScreen.packageName,
+                                            targetUidOrLabel = secKey,
+                                            actionSignature = secSig,
+                                            preActionDigest = midDigest,
+                                            category = secMutCategory,
+                                            nowMs = clockMs(),
+                                        )
+                                    }
+                                    try {
+                                        driver.waitForUiSettle(snappedSecond)
+                                    } catch (ce: CancellationException) {
+                                        throw ce
+                                    } catch (_: Throwable) {
+                                    }
+                                    if (gen != generationCounter.get()) return
+
+                                    val secSummary = snappedSecond.intentReason.ifBlank { secondResult.message }
+                                    val secStatus = if (secondResult.succeeded) "ok" else "failed: ${secondResult.message}"
+                                    goalHistory.add("Step $stepIndex.2: $secSummary ($secStatus)")
+                                    infoPool.recordStep(stepIndex, secSummary, secStatus, midBatchScreen.packageName)
+                                    recordStepAndMetrics(
+                                        command = goal,
+                                        routeBadge = "$routeBadge·BATCH",
+                                        summary = secSummary,
+                                        t0Ms = 0L,
+                                        t1Ms = 0L,
+                                        t2Ms = 0L,
+                                        t3Ms = 0L,
+                                        t4Ms = t4bMs,
+                                        t5Ms = 0L,
+                                        costUsd = 0.0,
+                                        succeeded = secondResult.succeeded,
+                                    )
+                                    batchSecondExecuted = true
+                                    batchSecondSucceeded = secondResult.succeeded
+                                    lastToolName = toolNameForAction(snappedSecond)
+                                    lastActionError = if (secondResult.succeeded) "" else secondResult.message
+                                }
+                            }
+                        }
                     }
+
+                    // Post-action structural settle check + 1350ms stale re-observe.
+                    val (afterScreen, afterDigest) = observePostActionWithStaleReobserve(beforeDigest, gen)
                     if (gen != generationCounter.get()) return
 
-                    val sig = actionSignature(effectiveAction)
-                    val repeatedStateAction = !visitedStateActions.add(beforeFingerprint to sig)
-                    val isNoOp = afterScreen != null && afterScreen.fingerprint() == beforeFingerprint
+                    val repeatedStateAction = !visitedStateActions.add(beforeDigest to sig)
+                    val isNoOp = afterDigest != null && afterDigest == beforeDigest
+                    val stepSucceeded = result.succeeded && (!batchSecondExecuted || batchSecondSucceeded)
 
-                    if (isNoOp || repeatedStateAction) {
-                        consecutiveNoOpCount++
-                        if (consecutiveNoOpCount >= MAX_CONSECUTIVE_NO_OPS) {
-                            driver.speakFeedback(STUCK_LOOP_MESSAGE)
-                            clearGoalAndSetState(AgentState.Listening(STUCK_LOOP_MESSAGE, isMicActive = false))
-                            return
+                    if (!stepSucceeded || isNoOp || repeatedStateAction) {
+                        val errorContext = if (!stepSucceeded) {
+                            "${lastActionError.ifBlank { "failed" }}:${afterDigest.orEmpty().take(12)}"
+                        } else {
+                            "noop:${afterDigest.orEmpty().take(12)}"
                         }
-                        reflectionHint = buildNoOpReflectionHint(stepIndex, stepSummary, result.succeeded)
+                        val advice = failureStreakBreaker.recordOutcome(
+                            toolName = lastToolName,
+                            errorOrScreenDigest = errorContext,
+                            succeeded = false,
+                        )
+                        if (advice.forceSwitch) {
+                            failureStreakDirective = advice.promptDirective
+                        }
+                        if (advice.escalateToFrontierVlm) {
+                            escalatedModelId = resolveEscalatedModel(
+                                currentModelId = escalatedModelId ?: _snapshot.value.activeModelId,
+                                streakCount = advice.streakCount,
+                            )
+                            explicitVisionRequested = true
+                        }
+
+                        if (isNoOp || repeatedStateAction) {
+                            consecutiveNoOpCount++
+                            if (consecutiveNoOpCount >= MAX_CONSECUTIVE_NO_OPS) {
+                                driver.speakFeedback(STUCK_LOOP_MESSAGE)
+                                clearGoalAndSetState(AgentState.Listening(STUCK_LOOP_MESSAGE, isMicActive = false))
+                                return
+                            }
+                            val baseHint = buildNoOpReflectionHint(stepIndex, stepSummary, stepSucceeded)
+                            reflectionHint = if (advice.forceSwitch) {
+                                "$baseHint ${advice.promptDirective}"
+                            } else {
+                                baseHint
+                            }
+                        } else {
+                            // Action failed but screen changed slightly; inject directive if streak triggered.
+                            reflectionHint = if (advice.forceSwitch) advice.promptDirective else "Step $stepIndex failed: $lastActionError"
+                        }
                     } else if (afterScreen != null) {
                         consecutiveNoOpCount = 0
                         reflectionHint = null
+                        failureStreakDirective = null
+                        escalatedModelId = null
+                        explicitVisionRequested = false
+                        failureStreakBreaker.recordOutcome(lastToolName, "", succeeded = true)
                     }
                 }
             }
         }
 
-        // Loop hit MAX_STEPS without a terminal finish_task/ask_user/speak_only.
+        // Loop hit MAX_AUTONOMOUS_STEPS without a terminal finish_task/ask_user/speak_only.
         if (gen == generationCounter.get()) {
             val wrapUp = "Reached the $maxSteps-step limit for this task."
             driver.speakFeedback(wrapUp)
             clearGoalAndSetState(AgentState.Listening(wrapUp, isMicActive = false))
         }
+    }
+
+    private suspend fun observePostActionWithStaleReobserve(
+        beforeDigest: String,
+        gen: Long,
+    ): Pair<ScreenSnapshot?, String?> {
+        var afterScreen = captureLightweightOrNull()
+        if (gen != generationCounter.get()) return null to null
+        var afterDigest = afterScreen?.let { structuralUiSettle.structuralDigest(it) }
+
+        if (afterScreen != null && afterDigest == beforeDigest && staleReobserveDelayMs > 0L) {
+            delay(staleReobserveDelayMs)
+            if (gen != generationCounter.get()) return null to null
+            val reobserved = captureLightweightOrNull()
+            if (reobserved != null) {
+                afterScreen = reobserved
+                afterDigest = structuralUiSettle.structuralDigest(reobserved)
+            }
+        }
+        return afterScreen to afterDigest
+    }
+
+    private suspend fun captureLightweightOrNull(): ScreenSnapshot? = try {
+        driver.captureSnapshot(includeScreenshot = false)
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun snapActionToLiveTree(action: UiAction, snapshot: ScreenSnapshot): UiAction {
+        if (snapshot.nodes.isEmpty()) return action
+        return when (action) {
+            is UiAction.Tap -> {
+                // Never snap a point away from an overlay exclusion zone (preserve SafetyGate self-click check).
+                if (snapshot.overlayExclusionBounds.any { it.contains(action.x, action.y) }) {
+                    return action
+                }
+                if (action.nodeId != null) {
+                    val exactNode = snapshot.nodes.firstOrNull { it.id == action.nodeId }
+                    if (exactNode != null) {
+                        return action.copy(
+                            x = exactNode.bounds.centerX,
+                            y = exactNode.bounds.centerY,
+                            label = action.label.ifBlank { exactNode.displayLabel },
+                        )
+                    }
+                }
+                val (nx, ny) = AccessibilityTraversalGuard.toNormalizedPoint(
+                    x = action.x,
+                    y = action.y,
+                    screenWidth = snapshot.screenWidth,
+                    screenHeight = snapshot.screenHeight,
+                )
+                val resolved = targetResolver.resolve(
+                    snapshot = snapshot,
+                    spec = TargetSpec(
+                        nodeId = action.nodeId,
+                        label = action.label.ifBlank { null },
+                        normX = nx,
+                        normY = ny,
+                    ),
+                )
+                if (resolved != null) {
+                    action.copy(
+                        x = resolved.pixelCenterX,
+                        y = resolved.pixelCenterY,
+                        nodeId = resolved.node.id,
+                        label = action.label.ifBlank { resolved.node.displayLabel },
+                    )
+                } else {
+                    action
+                }
+            }
+
+            is UiAction.ClickNode -> {
+                if (snapshot.nodes.any { it.id == action.nodeId }) {
+                    return action
+                }
+                val resolved = if (action.label.isNotBlank()) {
+                    targetResolver.resolve(snapshot, TargetSpec(label = action.label))
+                } else {
+                    null
+                }
+                if (resolved != null) {
+                    action.copy(
+                        nodeId = resolved.node.id,
+                        label = action.label.ifBlank { resolved.node.displayLabel },
+                    )
+                } else {
+                    action
+                }
+            }
+
+            is UiAction.TypeText -> {
+                if (action.targetNodeId != null && snapshot.nodes.none { it.id == action.targetNodeId }) {
+                    val focusedEditable = snapshot.nodes.firstOrNull { it.editable && it.focused }
+                        ?: snapshot.nodes.firstOrNull { it.editable }
+                    if (focusedEditable != null) {
+                        action.copy(targetNodeId = focusedEditable.id)
+                    } else {
+                        action
+                    }
+                } else {
+                    action
+                }
+            }
+
+            else -> action
+        }
+    }
+
+    private fun resolveExpectedBatchTargetUid(
+        firstAction: UiAction,
+        secondAction: UiAction,
+        beforeScreen: ScreenSnapshot,
+    ): String? {
+        val fromSecond = when (secondAction) {
+            is UiAction.TypeText -> secondAction.targetNodeId?.let { id ->
+                beforeScreen.nodes.firstOrNull { it.id == id }?.uid?.takeIf { it.isNotBlank() }
+            }
+            is UiAction.Tap -> secondAction.nodeId?.let { id ->
+                beforeScreen.nodes.firstOrNull { it.id == id }?.uid?.takeIf { it.isNotBlank() }
+            }
+            is UiAction.ClickNode -> beforeScreen.nodes.firstOrNull { it.id == secondAction.nodeId }
+                ?.uid?.takeIf { it.isNotBlank() }
+            is UiAction.ScrollNode -> beforeScreen.nodes.firstOrNull { it.id == secondAction.nodeId }
+                ?.uid?.takeIf { it.isNotBlank() }
+            else -> null
+        }
+        if (fromSecond != null) return fromSecond
+
+        // For Tap/ClickNode + TypeText without explicit targetNodeId, expect the tapped input node UID to persist.
+        if (secondAction is UiAction.TypeText) {
+            val firstNodeId = when (firstAction) {
+                is UiAction.Tap -> firstAction.nodeId
+                is UiAction.ClickNode -> firstAction.nodeId
+                else -> null
+            }
+            if (firstNodeId != null) {
+                return beforeScreen.nodes.firstOrNull { it.id == firstNodeId }?.uid?.takeIf { it.isNotBlank() }
+            }
+        }
+        return null
+    }
+
+    private fun resolveNodeForAction(action: UiAction, snapshot: ScreenSnapshot): UiNode? = when (action) {
+        is UiAction.Tap -> action.nodeId?.let { id -> snapshot.nodes.firstOrNull { it.id == id } }
+            ?: snapshot.nodes.firstOrNull { it.bounds.contains(action.x, action.y) }
+        is UiAction.ClickNode -> snapshot.nodes.firstOrNull { it.id == action.nodeId }
+        is UiAction.ScrollNode -> snapshot.nodes.firstOrNull { it.id == action.nodeId }
+        is UiAction.TypeText -> action.targetNodeId?.let { id -> snapshot.nodes.firstOrNull { it.id == id } }
+        else -> null
+    }
+
+    private fun resolveTargetLabel(action: UiAction, node: UiNode?): String = when (action) {
+        is UiAction.Tap -> action.label.ifBlank { node?.displayLabel.orEmpty() }
+        is UiAction.ClickNode -> action.label.ifBlank { node?.displayLabel.orEmpty() }
+        is UiAction.TypeText -> action.text.ifBlank { node?.displayLabel.orEmpty() }
+        else -> node?.displayLabel.orEmpty()
+    }
+
+    private fun resolveTargetKey(action: UiAction, node: UiNode?): String {
+        val uid = node?.uid?.takeIf { it.isNotBlank() }
+        if (uid != null) return uid
+        val label = resolveTargetLabel(action, node)
+        if (label.isNotBlank()) return label
+        return actionSignature(action)
+    }
+
+    private fun resolveEscalatedModel(currentModelId: String, streakCount: Int): String = when {
+        currentModelId == OpenCodeGoModels.DEFAULT_VISION_MODEL && streakCount < 3 ->
+            OpenCodeGoModels.QWEN_VISION_MODEL
+        else -> OpenCodeGoModels.GPT_VISION_MODEL
+    }
+
+    private fun toolNameForAction(action: UiAction): String = when (action) {
+        is UiAction.Tap -> "tap"
+        is UiAction.ClickNode -> "click_node"
+        is UiAction.LongPress -> "long_press"
+        is UiAction.Swipe -> "swipe"
+        is UiAction.Scroll -> "scroll"
+        is UiAction.ScrollNode -> "scroll_node"
+        is UiAction.TypeText -> "type_text"
+        is UiAction.HideKeyboard -> "hide_keyboard"
+        is UiAction.RefreshWebView -> "refresh_webview"
+        is UiAction.Remember -> "remember"
+        is UiAction.OpenApp -> "open_app"
+        is UiAction.GoBack -> "go_back"
+        is UiAction.GoHome -> "go_home"
+        is UiAction.GuideHighlight -> "guide_highlight"
+        is UiAction.Wait -> "wait"
+        is UiAction.AskUser -> "ask_user"
+        is UiAction.FinishTask -> "finish_task"
+        is UiAction.SpeakOnly -> "speak_only"
+        is UiAction.Stop -> "stop"
+    }
+
+    private fun isImmediateStopCommand(trimmed: String): Boolean {
+        val normalizedStop = trimmed
+            .lowercase(Locale.ROOT)
+            .replace(TRAILING_PUNCTUATION_REGEX, "")
+            .trim()
+        return normalizedStop in IMMEDIATE_STOP_WORDS
     }
 
     private fun handleDryRunDecision(
@@ -1348,10 +2178,15 @@ class AgentSessionController(
 
     private fun actionSignature(action: UiAction): String = when (action) {
         is UiAction.Tap -> "tap:${action.nodeId ?: "${action.x / 24},${action.y / 24}"}"
+        is UiAction.ClickNode -> "click_node:${action.nodeId}"
         is UiAction.LongPress -> "long_press:${action.x / 24},${action.y / 24}"
         is UiAction.Swipe -> "swipe:${action.startX / 32},${action.startY / 32}->${action.endX / 32},${action.endY / 32}"
         is UiAction.Scroll -> "scroll:${action.direction.name}"
+        is UiAction.ScrollNode -> "scroll_node:${action.nodeId}:${action.direction.name}"
         is UiAction.TypeText -> "type:${action.targetNodeId}:${action.text}"
+        is UiAction.HideKeyboard -> "hide_keyboard"
+        is UiAction.RefreshWebView -> "refresh_webview"
+        is UiAction.Remember -> "remember:${action.note.take(32)}"
         is UiAction.OpenApp -> "open:${action.appName.lowercase(Locale.ROOT)}:${action.deepLinkUri.orEmpty()}"
         is UiAction.GoBack -> "back"
         is UiAction.GoHome -> "home"
@@ -1385,6 +2220,17 @@ class AgentSessionController(
                 intentReason = "Highlight $label",
             )
         }
+        is UiAction.ClickNode -> {
+            val node = snapshot.nodes.firstOrNull { it.id == action.nodeId }
+            val bounds = matchedBounds ?: node?.bounds ?: UiRect(100, 300, 500, 420)
+            val label = action.label.ifBlank { node?.displayLabel.orEmpty().ifBlank { "here" } }
+            UiAction.GuideHighlight(
+                bounds = bounds,
+                label = "Tap $label",
+                spokenHint = "Tap $label here.",
+                intentReason = "Highlight $label",
+            )
+        }
         else -> action
     }
 
@@ -1404,6 +2250,10 @@ class AgentSessionController(
                         right = (action.x + 48).coerceAtMost(snapshot.screenWidth.coerceAtLeast(action.x + 48)),
                         bottom = (action.y + 48).coerceAtMost(snapshot.screenHeight.coerceAtLeast(action.y + 48)),
                     )
+            }
+            is UiAction.ClickNode -> {
+                snapshot.nodes.firstOrNull { it.id == action.nodeId }?.bounds
+                    ?: UiRect(100, 300, 500, 420)
             }
             is UiAction.LongPress -> UiRect(
                 left = (action.x - 48).coerceAtLeast(0),
@@ -1510,6 +2360,15 @@ class AgentSessionController(
         }
     }
 
+    private data class PendingAskUserMeta(
+        val goalHistory: List<String>,
+        val allowOwnPackage: Boolean,
+        val modeOverride: ExecutionMode?,
+        val goalStartedMs: Long,
+        val pausedAtMs: Long,
+        val maxSteps: Int,
+    )
+
     private data class PendingConfirmContext(
         val request: ConfirmRequest,
         val command: String,
@@ -1529,16 +2388,22 @@ class AgentSessionController(
         val modeOverride: ExecutionMode?,
         val goalStartedMs: Long,
         val pausedAtMs: Long,
-        val beforeFingerprint: ScreenFingerprint?,
+        val beforeDigest: String?,
+        val packageName: String,
+        val targetKey: String,
+        val targetLabel: String,
         val consecutiveNoOpCount: Int,
-        val visitedStateActions: Set<Pair<ScreenFingerprint, String>>,
+        val visitedStateActions: Set<Pair<String, String>>,
     )
 
     companion object {
-        const val MAX_STEPS = 10
+        const val MAX_AUTONOMOUS_STEPS = 20
+        const val MAX_STEPS = MAX_AUTONOMOUS_STEPS
         const val MAX_GOAL_WALL_MS = 60_000L
+        const val STALE_REOBSERVE_DELAY_MS = 1_350L
         private const val MAX_CONSECUTIVE_NO_OPS = 3
         private const val MAX_SELF_CLICK_RETRIES = 2
+        private const val MAX_CATALOG_APPS = 30
         private const val OWN_PACKAGE_NAME = "com.skydive.mobile"
         private const val SELF_CLICK_REFLECTION_HINT =
             "Blocked self-click on AERO app (com.skydive.mobile). NEVER tap AERO's own UI; " +
@@ -1551,5 +2416,28 @@ class AgentSessionController(
         private const val STUCK_LOOP_MESSAGE = "I couldn't make further progress on that screen."
         private val TRAILING_PUNCTUATION_REGEX = Regex("[.!?]+$")
         private val IMMEDIATE_STOP_WORDS = setOf("stop", "cancel", "halt", "abort", "stop now", "emergency stop")
+
+        /**
+         * Determines whether the current accessibility tree has a visual blind spot that warrants
+         * on-demand screenshot capture (tree-first default saves vision calls on labeled screens).
+         */
+        fun detectVisualBlindSpot(
+            snapshot: ScreenSnapshot,
+            failureStreak: Int = 0,
+            explicitVisionRequested: Boolean = false,
+        ): String? {
+            if (explicitVisionRequested) return "explicit_escalation"
+            if (failureStreak >= FailureStreakBreaker.DEFAULT_THRESHOLD) return "failure_streak"
+            val interactiveCount = snapshot.nodes.count {
+                it.clickable || it.editable || it.scrollable || it.checkable
+            }
+            if (interactiveCount == 0) return "zero_interactive"
+            if (snapshot.nodes.isNotEmpty() && interactiveCount < 2) return "canvas_flutter_webview_sparse"
+            val unlabeledClickableCount = snapshot.nodes.count {
+                it.clickable && it.text.isBlank() && it.contentDesc.isBlank() && it.hint.isBlank()
+            }
+            if (unlabeledClickableCount >= 3) return "unlabeled_controls"
+            return null
+        }
     }
 }

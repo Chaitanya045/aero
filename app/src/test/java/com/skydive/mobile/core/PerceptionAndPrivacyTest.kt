@@ -642,4 +642,36 @@ class PerceptionAndPrivacyTest {
         assertTrue(BankingAppMatcher.isSecurePackage("com.chasebank.app"))
         assertEquals(AppSecurityCategory.BANKING, BankingAppMatcher.classify("com.citi.citimobile"))
     }
+
+    @Test
+    fun piiRedactorDoubleRedactionPreservesPiiRedactionRectsAndSentinelDefenseInDepth() {
+        val rawSnapshot = ScreenSnapshot(
+            generation = 1L,
+            timestampMs = 1000L,
+            packageName = "com.example.console",
+            screenWidth = 1080,
+            screenHeight = 2400,
+            nodes = listOf(
+                UiNode(id = 1, text = "MySecretPass123", bounds = UiRect(50, 100, 500, 180), isPassword = true),
+                UiNode(id = 2, text = "OTP is 839201", bounds = UiRect(60, 220, 900, 320)),
+                UiNode(id = 3, contentDesc = "Bearer sk-proj-9Xk2mNpQ7vR4tL8wZ1aB", bounds = UiRect(60, 360, 900, 460)),
+                UiNode(id = 4, text = "Safe Button", bounds = UiRect(100, 1800, 900, 1920), clickable = true),
+            ),
+        )
+
+        val firstPass = redactor.redact(rawSnapshot)
+        assertEquals(3, firstPass.redactionRects.size)
+        assertEquals(firstPass.redactionRects, firstPass.snapshot.piiRedactionRects)
+
+        // Second pass on already-redacted snapshot MUST preserve all 3 visual redaction rects!
+        val secondPass = redactor.redact(firstPass.snapshot)
+        assertEquals(firstPass.redactionRects, secondPass.redactionRects)
+        assertEquals(firstPass.redactionRects, secondPass.snapshot.piiRedactionRects)
+
+        // Defense-in-depth: even if piiRedactionRects were stripped before pass 2, [REDACTED_*] sentinels still emit >=8px rects.
+        val strippedSnapshot = firstPass.snapshot.copy(piiRedactionRects = emptyList())
+        val sentinelPass = redactor.redact(strippedSnapshot)
+        assertEquals(firstPass.redactionRects, sentinelPass.redactionRects)
+        assertEquals(firstPass.redactionRects, sentinelPass.snapshot.piiRedactionRects)
+    }
 }

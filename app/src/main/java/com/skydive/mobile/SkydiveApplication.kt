@@ -210,7 +210,17 @@ class SkydiveApplication : Application(), MainAppHost {
 
     override fun submitCommand(command: String, allowOwnPackage: Boolean) {
         val effectiveAllowOwn = allowOwnPackage || FixtureActivity.isForeground
-        sessionController.submitUserCommand(command, allowOwnPackage = effectiveAllowOwn)
+        val currentState = sessionController.snapshot.value.state
+        if (currentState is AgentState.Thinking || currentState is AgentState.Acting) {
+            sessionController.steer(command, allowOwnPackage = effectiveAllowOwn)
+        } else {
+            sessionController.submitUserCommand(command, allowOwnPackage = effectiveAllowOwn)
+        }
+    }
+
+    override fun steer(instruction: String, allowOwnPackage: Boolean) {
+        val effectiveAllowOwn = allowOwnPackage || FixtureActivity.isForeground
+        sessionController.steer(instruction, allowOwnPackage = effectiveAllowOwn)
     }
 
     override fun runDryRunDemo() {

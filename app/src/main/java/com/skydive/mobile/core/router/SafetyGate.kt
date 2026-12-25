@@ -206,6 +206,10 @@ class SafetyGate {
                 val effectiveLabel = action.label.ifBlank { matchedNode?.displayLabel.orEmpty() }
                 !isBlankIconTap && action.label.isNotBlank() && !isGenericConfirmLabel(effectiveLabel)
             }
+            is UiAction.ClickNode -> {
+                val effectiveLabel = action.label.ifBlank { matchedNode?.displayLabel.orEmpty() }
+                !isBlankIconTap && action.label.isNotBlank() && !isGenericConfirmLabel(effectiveLabel)
+            }
             is UiAction.LongPress -> !isBlankIconTap && matchedNode != null
             is UiAction.TypeText -> !action.submit
             is UiAction.Swipe -> matchedNode != null
@@ -248,6 +252,11 @@ class SafetyGate {
                     approvedAction.nodeId == other.nodeId &&
                     approvedAction.label == other.label
             }
+            is UiAction.ClickNode -> {
+                val other = actualAction as UiAction.ClickNode
+                approvedAction.nodeId == other.nodeId &&
+                    approvedAction.label == other.label
+            }
             is UiAction.LongPress -> {
                 val other = actualAction as UiAction.LongPress
                 approvedAction.x == other.x &&
@@ -265,6 +274,11 @@ class SafetyGate {
                 val other = actualAction as UiAction.Scroll
                 approvedAction.direction == other.direction &&
                     approvedAction.amountFraction == other.amountFraction
+            }
+            is UiAction.ScrollNode -> {
+                val other = actualAction as UiAction.ScrollNode
+                approvedAction.nodeId == other.nodeId &&
+                    approvedAction.direction == other.direction
             }
             is UiAction.TypeText -> {
                 val other = actualAction as UiAction.TypeText
@@ -298,6 +312,12 @@ class SafetyGate {
                 val other = actualAction as UiAction.FinishTask
                 approvedAction.summary == other.summary
             }
+            is UiAction.Remember -> {
+                val other = actualAction as UiAction.Remember
+                approvedAction.note == other.note
+            }
+            is UiAction.HideKeyboard,
+            is UiAction.RefreshWebView,
             is UiAction.GoBack,
             is UiAction.GoHome,
             is UiAction.Stop,
@@ -412,6 +432,19 @@ class SafetyGate {
         snapshot: ScreenSnapshot,
         allowOwnPackage: Boolean,
     ): SafetyDecision.Block? {
+        if (action is UiAction.ClickNode) {
+            val targetNode = snapshot.nodes.firstOrNull { it.id == action.nodeId }
+            if (targetNode != null &&
+                snapshot.overlayExclusionBounds.any { it.contains(targetNode.bounds.centerX, targetNode.bounds.centerY) }
+            ) {
+                return SafetyDecision.Block("Blocked self-click inside assistant overlay")
+            }
+            if (!allowOwnPackage && snapshot.packageName.equals(OWN_PACKAGE_NAME, ignoreCase = true)) {
+                return SafetyDecision.Block("Blocked self-click on assistant app")
+            }
+            return null
+        }
+
         val hitPoint: Pair<Int, Int>? = when (action) {
             is UiAction.Tap -> action.x to action.y
             is UiAction.LongPress -> action.x to action.y
@@ -438,11 +471,16 @@ class SafetyGate {
         is UiAction.Wait,
         is UiAction.AskUser,
         is UiAction.FinishTask,
+        is UiAction.HideKeyboard,
+        is UiAction.RefreshWebView,
+        is UiAction.Remember,
         -> false
         is UiAction.Tap,
+        is UiAction.ClickNode,
         is UiAction.LongPress,
         is UiAction.Swipe,
         is UiAction.Scroll,
+        is UiAction.ScrollNode,
         is UiAction.TypeText,
         is UiAction.OpenApp,
         is UiAction.GoBack,
@@ -452,6 +490,7 @@ class SafetyGate {
 
     private fun requiresIrreversibleCheck(action: UiAction): Boolean = when (action) {
         is UiAction.Tap,
+        is UiAction.ClickNode,
         is UiAction.LongPress,
         is UiAction.Swipe,
         -> true
@@ -468,6 +507,7 @@ class SafetyGate {
     private fun isUnlabeledIconAction(action: UiAction, matchedNode: UiNode?): Boolean {
         val explicitLabel = when (action) {
             is UiAction.Tap -> action.label.trim()
+            is UiAction.ClickNode -> action.label.trim()
             else -> ""
         }
         val nodeText = matchedNode?.text?.trim().orEmpty()
@@ -549,6 +589,7 @@ class SafetyGate {
     private fun buildActionText(action: UiAction, matchedNode: UiNode?): String = buildString {
         when (action) {
             is UiAction.Tap -> append(action.label).append(' ')
+            is UiAction.ClickNode -> append(action.label).append(' ')
             is UiAction.TypeText -> append(action.text).append(' ')
             is UiAction.OpenApp -> append(action.appName).append(' ')
             else -> Unit
@@ -608,6 +649,8 @@ class SafetyGate {
                 findBestNodeAtPoint(snapshot.nodes, action.x, action.y)
             }
         }
+        is UiAction.ClickNode -> snapshot.nodes.firstOrNull { it.id == action.nodeId }
+        is UiAction.ScrollNode -> snapshot.nodes.firstOrNull { it.id == action.nodeId }
         is UiAction.LongPress -> findBestNodeAtPoint(snapshot.nodes, action.x, action.y)
         is UiAction.TypeText -> action.targetNodeId?.let { id -> snapshot.nodes.firstOrNull { it.id == id } }
         else -> null
@@ -669,6 +712,7 @@ class SafetyGate {
 
         val actionDescription = when (action) {
             is UiAction.Tap -> "Tap button"
+            is UiAction.ClickNode -> "Click button"
             is UiAction.LongPress -> "Press and hold"
             is UiAction.TypeText -> if (action.submit) "Enter and submit text" else "Enter text"
             is UiAction.Swipe -> "Swipe item"
@@ -677,6 +721,11 @@ class SafetyGate {
 
         val targetDescription = when (action) {
             is UiAction.Tap -> action.label.ifBlank {
+                matchedNode?.displayLabel.orEmpty().ifBlank {
+                    userCommand.trim().ifBlank { "Selected button" }
+                }
+            }
+            is UiAction.ClickNode -> action.label.ifBlank {
                 matchedNode?.displayLabel.orEmpty().ifBlank {
                     userCommand.trim().ifBlank { "Selected button" }
                 }

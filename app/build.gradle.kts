@@ -23,8 +23,8 @@ android {
         applicationId = "com.skydive.mobile"
         minSdk = 28
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.4.0"
+        versionCode = 5
+        versionName = "0.5.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "OPENCODE_GO_BASE_URL", "\"https://opencode.ai/zen/go/v1\"")

@@ -14,6 +14,9 @@ interface MainAppHost {
         get() = MutableStateFlow(0f)
     val configStore: ConfigStore
     fun submitCommand(command: String, allowOwnPackage: Boolean = false)
+    fun steer(instruction: String, allowOwnPackage: Boolean = false) {
+        submitCommand(instruction, allowOwnPackage)
+    }
     fun runDryRunDemo()
     fun setMode(mode: ExecutionMode)
     fun setModel(modelId: String)
