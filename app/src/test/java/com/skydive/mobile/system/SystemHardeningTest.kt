@@ -1,5 +1,6 @@
 package com.skydive.mobile.system
 
+import android.accessibilityservice.AccessibilityService
 import android.content.SharedPreferences
 import com.skydive.mobile.core.model.ConfirmRequest
 import com.skydive.mobile.core.model.ScreenSnapshot
@@ -12,9 +13,13 @@ import com.skydive.mobile.ui.BiometricApprovalRegistry
 import com.skydive.mobile.ui.ConfigStore
 import com.skydive.mobile.ui.EphemeralAesKeyProvider
 import com.skydive.mobile.ui.SecretBox
+import com.skydive.mobile.ui.SecretKeyProvider
 import com.skydive.mobile.ui.overlay.OverlaySuspensionController
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -24,9 +29,12 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.security.InvalidKeyException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import javax.crypto.SecretKey
 
 class SystemHardeningTest {
 
@@ -576,6 +584,369 @@ class SystemHardeningTest {
     }
 
     // -------------------------------------------------------------------------
+    // 9. Adversarial Review Regression Tests (P0 + P1 Findings 1-11)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun accessibilityConfigDeclaresCanTakeScreenshotAndUsesFrameworkErrorConstants() {
+        val cwd = File(System.getProperty("user.dir") ?: ".")
+        val appDir = if (cwd.name == "app") cwd else File(cwd, "app")
+        val xmlFile = File(appDir, "src/main/res/xml/accessibility_service_config.xml")
+        assertTrue("Expected accessibility_service_config.xml at ${xmlFile.absolutePath}", xmlFile.exists())
+        val content = xmlFile.readText()
+        assertTrue(
+            "accessibility_service_config.xml MUST declare android:canTakeScreenshot=\"true\"",
+            content.contains("android:canTakeScreenshot=\"true\""),
+        )
+        assertEquals(3, AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT)
+        assertEquals(6, AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW)
+    }
+
+    @Test
+    fun intentShortcutRunnerGatesPrivilegedSettingsPanelsByAppName() {
+        val dispatched = mutableListOf<String>()
+        val runner = IntentShortcutRunner(
+            context = android.content.ContextWrapper(null),
+            deepLinkDispatcher = { uriOrAction, _, _ ->
+                dispatched.add(uriOrAction)
+                true
+            },
+        )
+
+        val privilegedPanels = listOf(
+            "accessibility settings",
+            "security settings",
+            "privacy settings",
+            "app settings",
+            "location settings",
+            "developer options",
+            "device admin",
+        )
+        for (panel in privilegedPanels) {
+            val unconfirmed = runner.openApp(appName = panel, deepLinkUri = null)
+            assertFalse("Unconfirmed '$panel' MUST be blocked", unconfirmed.succeeded)
+
+            val confirmedNoBio = runner.openApp(
+                appName = panel,
+                deepLinkUri = null,
+                userConfirmed = true,
+                biometricVerified = false,
+            )
+            assertFalse("Confirmed without biometric '$panel' MUST be blocked", confirmedNoBio.succeeded)
+        }
+        assertTrue("No privileged settings panel should dispatch without confirmation+biometric", dispatched.isEmpty())
+
+        // Confirmed + biometricVerified MUST succeed for privileged settings panels.
+        val approvedAccessibility = runner.openApp(
+            appName = "accessibility settings",
+            deepLinkUri = null,
+            userConfirmed = true,
+            biometricVerified = true,
+        )
+        assertTrue(approvedAccessibility.succeeded)
+        assertEquals(1, dispatched.size)
+        assertEquals("android.settings.ACCESSIBILITY_SETTINGS", dispatched.last())
+
+        // Benign settings panels continue working without confirmation.
+        for (benign in listOf("wifi settings", "battery settings", "storage settings")) {
+            val res = runner.openApp(appName = benign, deepLinkUri = null)
+            assertTrue("Expected benign settings '$benign' to succeed", res.succeeded)
+        }
+    }
+
+    @Test
+    fun configStoreFailsClosedOnEncryptionErrorRecoversViaKeyResetAndPurgesStaleCiphertext() {
+        // 1. Fail-closed: if encryption throws, NEVER persist plaintext in SharedPreferences.
+        val failingPrefs = InMemorySharedPreferences()
+        val alwaysFailingProvider = object : SecretKeyProvider {
+            override fun getOrCreateKey(): SecretKey = throw SecurityException("Keystore unavailable")
+            override fun resetKey(): SecretKey = throw SecurityException("Keystore reset failed")
+        }
+        val failingStore = ConfigStore(prefs = failingPrefs, secretBox = SecretBox(alwaysFailingProvider))
+        failingStore.apiKey = "sk-must-never-be-stored-plaintext"
+        failingStore.groqApiKey = "gsk_must_never_be_stored_plaintext"
+        assertNull(failingPrefs.getString(ConfigStore.KEY_API_KEY, null))
+        assertNull(failingPrefs.getString(ConfigStore.KEY_GROQ_API_KEY, null))
+
+        // 2. Recoverable key invalidation: resetKey() + single retry succeeds.
+        val backingProvider = EphemeralAesKeyProvider()
+        var firstKeyCall = true
+        var resetCalls = 0
+        val flakyKeyProvider = object : SecretKeyProvider {
+            override fun getOrCreateKey(): SecretKey {
+                if (firstKeyCall) {
+                    firstKeyCall = false
+                    throw InvalidKeyException("Simulated AndroidKeyStore invalidation")
+                }
+                return backingProvider.getOrCreateKey()
+            }
+
+            override fun resetKey(): SecretKey {
+                resetCalls++
+                return backingProvider.resetKey()
+            }
+        }
+        val recoveringBox = SecretBox(flakyKeyProvider)
+        val recoveredCipher = recoveringBox.encrypt("sk-recovered-after-reset")
+        assertEquals(1, resetCalls)
+        assertTrue(recoveringBox.isEncrypted(recoveredCipher))
+        assertEquals("sk-recovered-after-reset", recoveringBox.decrypt(recoveredCipher))
+
+        // 3. Permanent key invalidation on read: purges undecryptable stale ciphertext from SharedPreferences.
+        val stalePrefs = InMemorySharedPreferences()
+        val oldBox = SecretBox(EphemeralAesKeyProvider())
+        val newBox = SecretBox(EphemeralAesKeyProvider())
+        val staleCipher = oldBox.encrypt("sk-encrypted-with-old-invalidated-key")
+        stalePrefs.rawPut(ConfigStore.KEY_GROQ_API_KEY, staleCipher)
+        assertTrue(stalePrefs.contains(ConfigStore.KEY_GROQ_API_KEY))
+
+        val storeWithRotatedKey = ConfigStore(prefs = stalePrefs, secretBox = newBox)
+        assertEquals("", storeWithRotatedKey.groqApiKey)
+        assertFalse(
+            "Undecryptable stale ciphertext MUST be cleared after permanent key invalidation",
+            stalePrefs.contains(ConfigStore.KEY_GROQ_API_KEY),
+        )
+    }
+
+    @Test
+    fun overlaySuspensionControllerRecoversFromDetachCancellationAndSerializesConcurrentSettle() = runBlocking {
+        // 1. Cancellation while suspended inside onDetachForSuspend MUST NOT leak depth or leave overlay detached.
+        var detaches = 0
+        var reattaches = 0
+        val detachEntered = CompletableDeferred<Unit>()
+        val releaseDetach = CompletableDeferred<Unit>()
+        val cancelController = OverlaySuspensionController(
+            onDetachForSuspend = {
+                detaches++
+                detachEntered.complete(Unit)
+                releaseDetach.await()
+            },
+            onReattachAfterSuspend = { reattaches++ },
+            delayFn = {},
+        )
+        val job = launch {
+            cancelController.withOverlaySuspended(settleMs = 35L) {
+                "should_not_run"
+            }
+        }
+        detachEntered.await()
+        val cancelJob = launch { job.cancelAndJoin() }
+        releaseDetach.complete(Unit)
+        cancelJob.join()
+
+        assertEquals(1, detaches)
+        assertEquals(1, reattaches)
+        assertEquals(0, cancelController.currentSuspendDepth())
+
+        // 2. Concurrent caller entering during the 35ms settle window MUST wait the remaining settle time.
+        var fakeNow = 1_000L
+        val caller1InDelay = CompletableDeferred<Unit>()
+        val releaseCaller1Delay = CompletableDeferred<Unit>()
+        val recordedDelays = mutableListOf<Long>()
+        val raceController = OverlaySuspensionController(
+            onDetachForSuspend = {},
+            onReattachAfterSuspend = {},
+            delayFn = { ms ->
+                synchronized(recordedDelays) { recordedDelays.add(ms) }
+                if (ms == 35L) {
+                    caller1InDelay.complete(Unit)
+                    releaseCaller1Delay.await()
+                }
+            },
+            monotonicClockMs = { fakeNow },
+        )
+
+        val c1 = async {
+            raceController.withOverlaySuspended(settleMs = 35L) { "c1" }
+        }
+        caller1InDelay.await()
+        fakeNow = 1_010L // 10ms into the 35ms settle window -> 25ms remaining!
+        val c2 = async {
+            raceController.withOverlaySuspended(settleMs = 35L) { "c2" }
+        }
+        assertEquals("c2", c2.await())
+        releaseCaller1Delay.complete(Unit)
+        assertEquals("c1", c1.await())
+
+        assertEquals(listOf(35L, 25L), recordedDelays)
+        assertEquals(0, raceController.currentSuspendDepth())
+    }
+
+    @Test
+    fun raspShieldRecoversOnOwnPackageReturnAndRetriesFailedApplyProfile() {
+        val flagBridge = FakeServiceFlagBridge()
+        val overlayBridge = FakeOverlayShieldBridge()
+        val secureBridge = FakeSecureSettingsBridge(granted = false, initial = AERO_COMPONENT)
+        val controller = RaspShieldController(
+            serviceComponentFlattened = AERO_COMPONENT,
+            serviceFlagBridge = flagBridge,
+            overlayBridge = overlayBridge,
+            secureSettingsBridge = secureBridge,
+        )
+
+        // Enter banking app -> BANKING_SHIELDED.
+        val banking = controller.onForegroundPackageChanged("com.snapwork.hdfc", isActiveSession = true)
+        assertEquals(RaspShieldProfile.BANKING_SHIELDED, banking.profile)
+        assertEquals(RaspShieldController.BANKING_SHIELDED_FLAGS, banking.appliedFlags)
+        assertTrue(banking.overlayDetached)
+
+        // Fail applyProfile() on first return to own package (AERO / FixtureActivity).
+        flagBridge.nextReturn = false
+        val failedRestore = controller.onForegroundPackageChanged("com.skydive.mobile", isActiveSession = true)
+        assertFalse(failedRestore.bankingDetected)
+        assertFalse(failedRestore.overlayDetached)
+        assertEquals(1, overlayBridge.attachCalls)
+        assertEquals(
+            "appliedFlags must NOT update when applyProfile() returns false",
+            RaspShieldController.BANKING_SHIELDED_FLAGS,
+            failedRestore.appliedFlags,
+        )
+        val callsAfterFailedRestore = flagBridge.applyCalls
+
+        // Subsequent call MUST retry applyProfile() and restore ACTIVE_FULL_FLAGS cleanly.
+        flagBridge.nextReturn = true
+        val retriedRestore = controller.onForegroundPackageChanged("com.skydive.mobile", isActiveSession = true)
+        assertEquals(callsAfterFailedRestore + 1, flagBridge.applyCalls)
+        assertEquals(RaspShieldProfile.ACTIVE_FULL, retriedRestore.profile)
+        assertEquals(RaspShieldController.ACTIVE_FULL_FLAGS, retriedRestore.appliedFlags)
+        assertEquals(RaspShieldController.ACTIVE_FULL_EVENT_TYPES, retriedRestore.appliedEventTypes)
+    }
+
+    @Test
+    fun biometricApprovalRegistryEnforcesTtlAndPreventsDuplicateActiveTokenOverwrite() {
+        val req = ConfirmRequest(
+            id = "confirm_ttl_1",
+            appLabel = "UPI",
+            summaryTitle = "Confirm payment",
+            fields = listOf("Amount" to "₹500"),
+            pendingAction = UiAction.OpenApp("UPI", "upi://pay?pa=alice@upi"),
+            requiresBiometric = true,
+        )
+        var firstApproved = 0
+        var secondApproved = 0
+
+        val t0 = 10_000L
+        val token1 = BiometricApprovalRegistry.register(
+            request = req,
+            onApproved = { firstApproved++ },
+            onDenied = {},
+            nowMs = t0,
+            ttlMs = BiometricApprovalRegistry.DEFAULT_TTL_MS,
+        )
+        // Duplicate register for same active request.id MUST NOT overwrite active token or callbacks.
+        val token2 = BiometricApprovalRegistry.register(
+            request = req,
+            onApproved = { secondApproved++ },
+            onDenied = {},
+            nowMs = t0 + 5_000L,
+            ttlMs = BiometricApprovalRegistry.DEFAULT_TTL_MS,
+        )
+        assertEquals(token1, token2)
+        assertTrue(BiometricApprovalRegistry.hasActive(req.id, nowMs = t0 + 10_000L))
+
+        // After TTL (120_000ms), entry MUST expire and reject peek/completeApproved.
+        val afterExpiry = t0 + BiometricApprovalRegistry.DEFAULT_TTL_MS + 1L
+        assertNull(BiometricApprovalRegistry.peek(req.id, token1, nowMs = afterExpiry))
+        assertFalse(BiometricApprovalRegistry.completeApproved(req.id, token1, nowMs = afterExpiry))
+        assertEquals(0, firstApproved)
+        assertEquals(0, secondApproved)
+        assertEquals(0, BiometricApprovalRegistry.pendingCount(nowMs = afterExpiry))
+
+        // Cancel invalidates pending entry cleanly.
+        val token3 = BiometricApprovalRegistry.register(
+            request = req.copy(id = "confirm_cancel_1"),
+            onApproved = { firstApproved++ },
+            onDenied = {},
+            nowMs = afterExpiry,
+        )
+        assertTrue(BiometricApprovalRegistry.cancel("confirm_cancel_1"))
+        assertFalse(BiometricApprovalRegistry.completeApproved("confirm_cancel_1", token3, nowMs = afterExpiry + 10L))
+        assertEquals(0, firstApproved)
+    }
+
+    @Test
+    fun somAnnotatorAnnotateJpegFailsClosedWhenPiiMasksExist() {
+        val fakeRawJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x01, 0x02, 0x03)
+        val normalNodes = (1..6).map { i ->
+            UiNode(id = i, text = "Button $i", bounds = UiRect(20, i * 120, 400, i * 120 + 60), clickable = true)
+        }
+
+        // Explicit PII redaction rect + decode failure on JVM -> MUST fail closed with empty ByteArray!
+        val maskedResult = SomAnnotator.annotateJpeg(
+            rawJpeg = fakeRawJpeg,
+            nodes = normalNodes,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            piiRedactionRects = listOf(UiRect(10, 10, 300, 100)),
+        )
+        assertEquals(0, maskedResult.size)
+
+        // Password node without explicit redaction rects -> MUST ALSO fail closed!
+        val passwordNodes = normalNodes + UiNode(
+            id = 99,
+            text = "",
+            bounds = UiRect(40, 900, 800, 980),
+            editable = true,
+            isPassword = true,
+        )
+        val passwordResult = SomAnnotator.annotateJpeg(
+            rawJpeg = fakeRawJpeg,
+            nodes = passwordNodes,
+            screenWidth = 1080,
+            screenHeight = 2400,
+        )
+        assertEquals(0, passwordResult.size)
+
+        // Contrast: when NO PII masks exist, decode failure falls back to rawJpeg cleanly.
+        val unmaskedResult = SomAnnotator.annotateJpeg(
+            rawJpeg = fakeRawJpeg,
+            nodes = normalNodes,
+            screenWidth = 1080,
+            screenHeight = 2400,
+        )
+        assertEquals(fakeRawJpeg.size, unmaskedResult.size)
+    }
+
+    @Test
+    fun a11yReadGateMonotonicSequencePreventsStaleWorkerFromOverwritingNewerCache() = runBlocking {
+        val gate = A11yReadGate<String>(maxWorkers = 4, timeoutMs = 100L)
+        val staleStarted = CountDownLatch(1)
+        val releaseStale = CountDownLatch(1)
+        val staleFinished = CountDownLatch(1)
+        try {
+            // Call 1 (seq=1) wedges past timeoutMs and times out.
+            val timedOut = gate.read {
+                staleStarted.countDown()
+                releaseStale.await(5, TimeUnit.SECONDS)
+                try {
+                    "stale_v1"
+                } finally {
+                    staleFinished.countDown()
+                }
+            }
+            assertTrue(timedOut.timedOut)
+            assertTrue(staleStarted.await(1, TimeUnit.SECONDS))
+
+            // Call 2 (seq=2) completes quickly and populates cache with fresh_v2.
+            val fresh = gate.read { "fresh_v2" }
+            assertFalse(fresh.degraded)
+            assertEquals("fresh_v2", fresh.value)
+            assertEquals("fresh_v2", gate.cachedValue())
+
+            // Release wedged Call 1 (seq=1) -> must NOT overwrite fresh_v2!
+            releaseStale.countDown()
+            assertTrue(staleFinished.await(2, TimeUnit.SECONDS))
+            // Brief settle for worker to run post-readBlock updateCacheIfNewer.
+            Thread.sleep(40L)
+
+            assertEquals("fresh_v2", gate.cachedValue())
+        } finally {
+            releaseStale.countDown()
+            gate.shutdown()
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Test fakes
     // -------------------------------------------------------------------------
 
@@ -583,11 +954,12 @@ class SystemHardeningTest {
         var lastFlags: Int = -1
         var lastEventTypes: Int = -1
         var applyCalls: Int = 0
+        var nextReturn: Boolean = true
         override fun applyProfile(flags: Int, eventTypes: Int): Boolean {
             applyCalls++
             lastFlags = flags
             lastEventTypes = eventTypes
-            return true
+            return nextReturn
         }
     }
 

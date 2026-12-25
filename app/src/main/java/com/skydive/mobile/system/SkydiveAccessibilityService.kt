@@ -33,11 +33,14 @@ import com.skydive.mobile.core.perception.AccessibilityTraversalGuard
 import com.skydive.mobile.core.perception.RawUiNode
 import com.skydive.mobile.core.perception.RawWindowSnapshot
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Collections
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -352,7 +355,13 @@ class SkydiveAccessibilityService : AccessibilityService() {
     private val activeGestures = Collections.newSetFromMap(
         ConcurrentHashMap<CancellableContinuation<ActionResult>, Boolean>(),
     )
-    private val lastNodeLocators = ConcurrentHashMap<Int, NodeLocator>()
+    private val lastNodeLocators = AtomicReference<Map<Int, NodeLocator>>(emptyMap())
+
+    private val clipboardLock = Any()
+    private var pendingClipboardRestoreRunnable: Runnable? = null
+    private var savedUserClipboard: ClipData? = null
+    private var hasSavedUserClipboard: Boolean = false
+    private var activeClipboardToken: String? = null
 
     private val rootResolver = AccessibilityRootResolver()
     private val traversalGuard = AccessibilityTraversalGuard()
@@ -420,8 +429,10 @@ class SkydiveAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 lastUiChangeEpochMs.set(System.currentTimeMillis())
                 uiChangeVersion.incrementAndGet()
-                if (pkg.isNotBlank() && pkg != packageName) {
-                    lastWindowPackage.set(pkg)
+                if (pkg.isNotBlank()) {
+                    if (pkg != packageName) {
+                        lastWindowPackage.set(pkg)
+                    }
                     val shieldState = raspShieldController?.onForegroundPackageChanged(
                         packageName = pkg,
                         isActiveSession = isActivelyRunning(),
@@ -558,10 +569,16 @@ class SkydiveAccessibilityService : AccessibilityService() {
         screenWidth: Int = readServiceDisplayDimensions().first,
         screenHeight: Int = readServiceDisplayDimensions().second,
     ): CapturedHierarchy {
-        // Ensure full window/viewId flags are restored on non-banking screens before reading windows.
+        // Re-verify live foreground package so RASP shield recovers cleanly even if a
+        // window-state event was missed (e.g., returning from a banking app into AERO).
         val shield = raspShieldController
-        if (shield != null && shield.state().profile == RaspShieldProfile.IDLE_MINIMAL && !shield.state().bankingDetected) {
-            shield.onSessionActiveChanged(true)
+        if (shield != null) {
+            val livePkg = currentForegroundPackage().ifBlank { lastWindowPackage.get().orEmpty() }
+            if (livePkg.isNotBlank()) {
+                shield.onForegroundPackageChanged(packageName = livePkg, isActiveSession = true)
+            } else if (shield.state().profile == RaspShieldProfile.IDLE_MINIMAL && !shield.state().bankingDetected) {
+                shield.onSessionActiveChanged(true)
+            }
         }
         val gateResult = a11yReadGate.read {
             captureHierarchyInternal(screenWidth, screenHeight)
@@ -623,7 +640,11 @@ class SkydiveAccessibilityService : AccessibilityService() {
                     override fun onSuccess(screenshot: ScreenshotResult) {
                         val result = convertHardwareScreenshot(screenshot)
                         if (cont.isActive) {
-                            cont.resume(result)
+                            cont.resume(result) { _, outcome, _ ->
+                                if (outcome is ScreenshotOutcome.Success && !outcome.bitmap.isRecycled) {
+                                    outcome.bitmap.recycle()
+                                }
+                            }
                         } else if (result is ScreenshotOutcome.Success && !result.bitmap.isRecycled) {
                             result.bitmap.recycle()
                         }
@@ -631,7 +652,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
 
                     override fun onFailure(errorCode: Int) {
                         val result = when (errorCode) {
-                            ERROR_TAKE_SCREENSHOT_SECURE_WINDOW_CODE -> {
+                            AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW -> {
                                 val pkg = lastWindowPackage.get().ifBlank { currentForegroundPackage() }
                                 onSecureScreenDetected?.invoke(pkg, "FLAG_SECURE window blocked screenshot")
                                 ScreenshotOutcome.SecureBlocked(
@@ -639,7 +660,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
                                     errorCode = errorCode,
                                 )
                             }
-                            ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT_CODE -> {
+                            AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> {
                                 ScreenshotOutcome.Throttled(MonotonicScreenshotThrottle.DEFAULT_MIN_INTERVAL_MS)
                             }
                             else -> {
@@ -672,9 +693,14 @@ class SkydiveAccessibilityService : AccessibilityService() {
             softKeyboardController.setShowMode(SHOW_MODE_HIDDEN)
         }.getOrDefault(false)
         if (!hidden) return false
-        delay(restoreDelayMs.coerceIn(40L, 400L))
-        runCatching {
-            softKeyboardController.setShowMode(SHOW_MODE_AUTO)
+        try {
+            delay(restoreDelayMs.coerceIn(40L, 400L))
+        } finally {
+            withContext(NonCancellable) {
+                runCatching {
+                    softKeyboardController.setShowMode(SHOW_MODE_AUTO)
+                }
+            }
         }
         return true
     }
@@ -765,7 +791,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
      */
     suspend fun clickNode(nodeId: Int): ActionResult {
         val startedAt = SystemClock.elapsedRealtime()
-        val locator = lastNodeLocators[nodeId]
+        val locator = lastNodeLocators.get()[nodeId]
             ?: return ActionResult(
                 succeeded = false,
                 message = "Node [$nodeId] not found in latest hierarchy",
@@ -858,7 +884,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
         allowGestureFallback: Boolean = true,
     ): ActionResult {
         val startedAt = SystemClock.elapsedRealtime()
-        val locator = nodeId?.let { lastNodeLocators[it] }
+        val locator = nodeId?.let { lastNodeLocators.get()[it] }
         val root = findActiveRootNode()
         if (root != null) {
             val scrolled = try {
@@ -922,6 +948,16 @@ class SkydiveAccessibilityService : AccessibilityService() {
     ): ActionResult {
         val startedAt = SystemClock.elapsedRealtime()
 
+        if (isTargetOrFocusedNodeSensitive(targetNodeId)) {
+            val pkg = lastWindowPackage.get().ifBlank { currentForegroundPackage() }
+            onSecureScreenDetected?.invoke(pkg, "Password or sensitive input detected")
+            return ActionResult(
+                succeeded = false,
+                message = "Blocked typing into password or sensitive field",
+                dispatchMs = elapsedSince(startedAt),
+            )
+        }
+
         if (targetNodeId != null) {
             focusTargetNode(targetNodeId)
             delay(40L)
@@ -948,6 +984,16 @@ class SkydiveAccessibilityService : AccessibilityService() {
      */
     fun performTypeText(text: String, submit: Boolean, targetNodeId: Int? = null): ActionResult {
         val startedAt = SystemClock.elapsedRealtime()
+
+        if (isTargetOrFocusedNodeSensitive(targetNodeId)) {
+            val pkg = lastWindowPackage.get().ifBlank { currentForegroundPackage() }
+            onSecureScreenDetected?.invoke(pkg, "Password or sensitive input detected")
+            return ActionResult(
+                succeeded = false,
+                message = "Blocked typing into password or sensitive field",
+                dispatchMs = elapsedSince(startedAt),
+            )
+        }
 
         if (targetNodeId != null) {
             focusTargetNode(targetNodeId)
@@ -988,6 +1034,18 @@ class SkydiveAccessibilityService : AccessibilityService() {
                 )
 
             try {
+                // Live TOCTOU guard: never type or paste into a password or sensitive field.
+                runCatching { targetNode.refresh() }
+                if (isLiveSensitiveOrPasswordNode(targetNode)) {
+                    val pkg = lastWindowPackage.get().ifBlank { currentForegroundPackage() }
+                    onSecureScreenDetected?.invoke(pkg, "Password or sensitive input detected")
+                    return ActionResult(
+                        succeeded = false,
+                        message = "Blocked typing into password or sensitive field",
+                        dispatchMs = elapsedSince(startedAt),
+                    )
+                }
+
                 if (!runCatching { targetNode.isFocused }.getOrDefault(false)) {
                     runCatching { targetNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
                     runCatching { targetNode.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
@@ -1053,11 +1111,26 @@ class SkydiveAccessibilityService : AccessibilityService() {
         submit: Boolean,
     ): Boolean {
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
-        val previousClip = runCatching {
-            if (clipboard.hasPrimaryClip()) clipboard.primaryClip else null
-        }.getOrNull()
+        val token = "aero_clip_${UUID.randomUUID().toString().replace("-", "").take(12)}"
 
-        val sensitiveClip = ClipData.newPlainText("aero_input", text).apply {
+        synchronized(clipboardLock) {
+            // Cancel any pending restore from rapid back-to-back calls and preserve the original user clip.
+            pendingClipboardRestoreRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingClipboardRestoreRunnable = null
+            if (!hasSavedUserClipboard) {
+                val current = runCatching {
+                    if (clipboard.hasPrimaryClip()) clipboard.primaryClip else null
+                }.getOrNull()
+                val currentLabel = current?.description?.label?.toString().orEmpty()
+                if (!currentLabel.startsWith(AERO_CLIP_LABEL_PREFIX)) {
+                    savedUserClipboard = current
+                    hasSavedUserClipboard = true
+                }
+            }
+            activeClipboardToken = token
+        }
+
+        val sensitiveClip = ClipData.newPlainText("$AERO_CLIP_LABEL_PREFIX$token", text).apply {
             description.extras = PersistableBundle().apply {
                 val key = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     ClipDescription.EXTRA_IS_SENSITIVE
@@ -1065,6 +1138,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
                     EXTRA_IS_SENSITIVE_COMPAT
                 }
                 putBoolean(key, true)
+                putString(EXTRA_AERO_CLIP_TOKEN, token)
             }
         }
 
@@ -1072,7 +1146,16 @@ class SkydiveAccessibilityService : AccessibilityService() {
             clipboard.setPrimaryClip(sensitiveClip)
             true
         }.getOrDefault(false)
-        if (!clipSet) return false
+        if (!clipSet) {
+            synchronized(clipboardLock) {
+                if (activeClipboardToken == token) {
+                    activeClipboardToken = null
+                    savedUserClipboard = null
+                    hasSavedUserClipboard = false
+                }
+            }
+            return false
+        }
 
         val pasted = runCatching {
             targetNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
@@ -1082,16 +1165,44 @@ class SkydiveAccessibilityService : AccessibilityService() {
             trySubmitNode(targetNode)
         }
 
-        // Always restore (or clear) the user's clipboard after 450ms.
-        mainHandler.postDelayed({
+        // Restore or clear ONLY if this is still the latest AERO paste and the clipboard still carries our token.
+        val restoreRunnable = Runnable {
+            val clipToRestore: ClipData?
+            val shouldRestore: Boolean
+            synchronized(clipboardLock) {
+                if (activeClipboardToken != token) {
+                    return@Runnable
+                }
+                clipToRestore = savedUserClipboard
+                shouldRestore = hasSavedUserClipboard
+                pendingClipboardRestoreRunnable = null
+                activeClipboardToken = null
+                savedUserClipboard = null
+                hasSavedUserClipboard = false
+            }
+
             runCatching {
-                if (previousClip != null) {
-                    clipboard.setPrimaryClip(previousClip)
+                val currentDesc = clipboard.primaryClipDescription
+                val currentLabel = currentDesc?.label?.toString().orEmpty()
+                val currentToken = currentDesc?.extras?.getString(EXTRA_AERO_CLIP_TOKEN)
+                val matchesAeroClip = currentLabel == "$AERO_CLIP_LABEL_PREFIX$token" || currentToken == token
+                if (!matchesAeroClip) {
+                    return@runCatching
+                }
+                if (shouldRestore && clipToRestore != null) {
+                    clipboard.setPrimaryClip(clipToRestore)
                 } else {
                     clipboard.clearPrimaryClip()
                 }
             }
-        }, CLIPBOARD_RESTORE_DELAY_MS)
+        }
+
+        synchronized(clipboardLock) {
+            if (activeClipboardToken == token) {
+                pendingClipboardRestoreRunnable = restoreRunnable
+                mainHandler.postDelayed(restoreRunnable, CLIPBOARD_RESTORE_DELAY_MS)
+            }
+        }
 
         return pasted
     }
@@ -1167,8 +1278,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
                 editableOrdinal = if (node.editable) editableOrdinal else -1,
             )
         }
-        lastNodeLocators.clear()
-        lastNodeLocators.putAll(locators)
+        lastNodeLocators.set(Collections.unmodifiableMap(locators))
 
         val pkg = resolved.activeAppPackageName
             .ifBlank { resolved.topWindowPackageName }
@@ -1405,6 +1515,29 @@ class SkydiveAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun isLiveSensitiveOrPasswordNode(node: AccessibilityNodeInfo): Boolean {
+        if (runCatching { node.isPassword }.getOrDefault(false)) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            if (runCatching { node.isAccessibilityDataSensitive }.getOrDefault(false)) return true
+        }
+        return false
+    }
+
+    private fun isTargetOrFocusedNodeSensitive(targetNodeId: Int?): Boolean {
+        val root = findActiveRootNode() ?: return false
+        return try {
+            val targetNode = resolveTargetEditableNode(root, targetNodeId) ?: return false
+            try {
+                runCatching { targetNode.refresh() }
+                isLiveSensitiveOrPasswordNode(targetNode)
+            } finally {
+                if (targetNode !== root) recycleLegacy(targetNode)
+            }
+        } finally {
+            recycleLegacy(root)
+        }
+    }
+
     private fun tryPerformAccessibilityClick(
         nodeId: Int?,
         fallbackX: Int,
@@ -1413,11 +1546,18 @@ class SkydiveAccessibilityService : AccessibilityService() {
     ): Boolean {
         val root = findActiveRootNode() ?: return false
         return try {
-            val locator = nodeId?.let { lastNodeLocators[it] }
+            val locator = nodeId?.let { lastNodeLocators.get()[it] }
             val matched = locator?.let { findNodeMatchingLocator(root, it) }
                 ?: findBestClickableNodeAtPoint(root, fallbackX, fallbackY)
                 ?: return false
             try {
+                // Live TOCTOU guard: refuse to click a password or sensitive node.
+                runCatching { matched.refresh() }
+                if (isLiveSensitiveOrPasswordNode(matched)) {
+                    val pkg = lastWindowPackage.get().ifBlank { currentForegroundPackage() }
+                    onSecureScreenDetected?.invoke(pkg, "Password or sensitive target detected")
+                    return false
+                }
                 performClickOnNodeOrAncestor(matched, root, longClick)
             } finally {
                 if (matched !== root) recycleLegacy(matched)
@@ -1432,6 +1572,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
         root: AccessibilityNodeInfo,
         longClick: Boolean = false,
     ): Boolean {
+        if (isLiveSensitiveOrPasswordNode(node)) return false
         val actionId = if (longClick) AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
         val supports = { n: AccessibilityNodeInfo -> if (longClick) n.isLongClickable || n.isClickable else n.isClickable }
         if (runCatching { supports(node) && node.performAction(actionId) }.getOrDefault(false)) {
@@ -1443,6 +1584,10 @@ class SkydiveAccessibilityService : AccessibilityService() {
             hops++
             val nextParent = runCatching { parent.parent }.getOrNull()
             try {
+                if (isLiveSensitiveOrPasswordNode(parent)) {
+                    nextParent?.let { if (it !== root) recycleLegacy(it) }
+                    return false
+                }
                 if (runCatching { supports(parent) && parent.performAction(actionId) }.getOrDefault(false)) {
                     nextParent?.let { if (it !== root) recycleLegacy(it) }
                     return true
@@ -1483,7 +1628,11 @@ class SkydiveAccessibilityService : AccessibilityService() {
             visited++
             val rect = Rect()
             val got = runCatching { node.getBoundsInScreen(rect); true }.getOrDefault(false)
-            if (got && rect.contains(x, y) && runCatching { node.isVisibleToUser }.getOrDefault(false)) {
+            if (got &&
+                rect.contains(x, y) &&
+                runCatching { node.isVisibleToUser }.getOrDefault(false) &&
+                !isLiveSensitiveOrPasswordNode(node)
+            ) {
                 val clickable = runCatching { node.isClickable || node.isCheckable || node.isEditable }.getOrDefault(false)
                 val area = rect.width().toLong() * rect.height().toLong()
                 if (clickable && area in 1 until bestArea) {
@@ -1531,11 +1680,12 @@ class SkydiveAccessibilityService : AccessibilityService() {
     }
 
     private fun focusTargetNode(targetNodeId: Int) {
-        val locator = lastNodeLocators[targetNodeId] ?: return
+        val locator = lastNodeLocators.get()[targetNodeId] ?: return
         val root = findActiveRootNode() ?: return
         try {
             val targetNode = findNodeMatchingLocator(root, locator) ?: return
             try {
+                if (isLiveSensitiveOrPasswordNode(targetNode)) return
                 val alreadyFocused = runCatching { targetNode.isFocused }.getOrDefault(false)
                 if (!alreadyFocused) {
                     runCatching { targetNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
@@ -1663,7 +1813,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
         targetNodeId: Int?,
     ): AccessibilityNodeInfo? {
         if (targetNodeId != null) {
-            val locator = lastNodeLocators[targetNodeId]
+            val locator = lastNodeLocators.get()[targetNodeId]
             if (locator != null) {
                 findNodeMatchingLocator(root, locator)?.let { return it }
             }
@@ -1778,7 +1928,17 @@ class SkydiveAccessibilityService : AccessibilityService() {
         if (!connected.compareAndSet(true, false)) return
         consumedVolumeDown = false
         abortAllGestures()
-        lastNodeLocators.clear()
+        synchronized(clipboardLock) {
+            pendingClipboardRestoreRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingClipboardRestoreRunnable = null
+            activeClipboardToken = null
+            savedUserClipboard = null
+            hasSavedUserClipboard = false
+        }
+        runCatching {
+            softKeyboardController.setShowMode(SHOW_MODE_AUTO)
+        }
+        lastNodeLocators.set(emptyMap())
         a11yReadGate.clearCache()
         raspShieldController = null
         runOnMain {
@@ -1817,8 +1977,8 @@ class SkydiveAccessibilityService : AccessibilityService() {
         private const val SCREENSHOT_TIMEOUT_MS = 3_000L
         private const val CLIPBOARD_RESTORE_DELAY_MS = 450L
         private const val EXTRA_IS_SENSITIVE_COMPAT = "android.content.extra.IS_SENSITIVE"
-        private const val ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT_CODE = 5
-        private const val ERROR_TAKE_SCREENSHOT_SECURE_WINDOW_CODE = 6
+        private const val AERO_CLIP_LABEL_PREFIX = "aero_input:"
+        private const val EXTRA_AERO_CLIP_TOKEN = "aero.extra.CLIP_TOKEN"
 
         @Volatile
         var instance: SkydiveAccessibilityService? = null

@@ -3,14 +3,22 @@ package com.skydive.mobile.ui
 import android.content.Context
 import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
+import android.util.Log
 import com.skydive.mobile.BuildConfig
 import com.skydive.mobile.core.model.CloudConfig
 import com.skydive.mobile.core.model.ExecutionMode
 import com.skydive.mobile.core.model.OpenCodeGoModels
 import com.skydive.mobile.core.model.SttBackend
+import java.security.GeneralSecurityException
+import java.security.InvalidKeyException
 import java.security.KeyStore
+import java.security.KeyStoreException
+import java.security.ProviderException
+import java.security.UnrecoverableKeyException
 import java.util.Base64
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -22,6 +30,7 @@ import javax.crypto.spec.GCMParameterSpec
  */
 interface SecretKeyProvider {
     fun getOrCreateKey(): SecretKey
+    fun resetKey(): SecretKey = getOrCreateKey()
 }
 
 /**
@@ -30,11 +39,26 @@ interface SecretKeyProvider {
 class AndroidKeyStoreSecretKeyProvider(
     private val keyAlias: String = DEFAULT_KEY_ALIAS,
 ) : SecretKeyProvider {
-    override fun getOrCreateKey(): SecretKey {
+    private val keyLock = Any()
+
+    override fun getOrCreateKey(): SecretKey = synchronized(keyLock) {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val existing = keyStore.getKey(keyAlias, null) as? SecretKey
-        if (existing != null) return existing
+        if (existing != null) return@synchronized existing
+        generateNewKey()
+    }
 
+    override fun resetKey(): SecretKey = synchronized(keyLock) {
+        runCatching {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (keyStore.containsAlias(keyAlias)) {
+                keyStore.deleteEntry(keyAlias)
+            }
+        }
+        generateNewKey()
+    }
+
+    private fun generateNewKey(): SecretKey {
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         val spec = KeyGenParameterSpec.Builder(
             keyAlias,
@@ -73,10 +97,26 @@ class EphemeralAesKeyProvider(
             }
         }
     }
+
+    override fun resetKey(): SecretKey = synchronized(this) {
+        KeyGenerator.getInstance("AES").apply { init(256) }.generateKey().also {
+            cachedKey = it
+        }
+    }
 }
 
 /**
- * Lightweight AES-256-GCM authenticated encryption box (~60 LOC, zero extra Gradle deps).
+ * Structured outcome of [SecretBox.decryptDetailed] allowing callers to purge stale ciphertext
+ * when the backing key was permanently invalidated or the GCM authentication tag fails.
+ */
+sealed interface SecretDecryptResult {
+    data class Success(val plaintext: String) : SecretDecryptResult
+    data class PermanentlyInvalid(val cause: Throwable?) : SecretDecryptResult
+    data class Failed(val cause: Throwable?) : SecretDecryptResult
+}
+
+/**
+ * Lightweight AES-256-GCM authenticated encryption box (~90 LOC, zero extra Gradle deps).
  * Uses Keystore/JCE-generated fresh 12-byte IVs per write and 128-bit authentication tags.
  * Payload format: `v1:gcm:<base64_iv>:<base64_ciphertext_and_tag>`.
  */
@@ -86,7 +126,44 @@ class SecretBox(
     fun isEncrypted(raw: String?): Boolean = raw != null && raw.startsWith(PREFIX_V1_GCM)
 
     fun encrypt(plaintext: String): String {
-        val key = keyProvider.getOrCreateKey()
+        return try {
+            encryptWithKey(plaintext, keyProvider.getOrCreateKey())
+        } catch (err: Throwable) {
+            if (!isRecoverableKeyCorruption(err)) throw err
+            val freshKey = keyProvider.resetKey()
+            encryptWithKey(plaintext, freshKey)
+        }
+    }
+
+    fun decrypt(payload: String): String? =
+        (decryptDetailed(payload) as? SecretDecryptResult.Success)?.plaintext
+
+    fun decryptDetailed(payload: String): SecretDecryptResult {
+        if (!isEncrypted(payload)) return SecretDecryptResult.Failed(null)
+        return try {
+            val body = payload.removePrefix(PREFIX_V1_GCM)
+            val sep = body.indexOf(':')
+            if (sep <= 0 || sep >= body.lastIndex) return SecretDecryptResult.PermanentlyInvalid(null)
+            val decoder = Base64.getDecoder()
+            val iv = decoder.decode(body.substring(0, sep))
+            val ciphertext = decoder.decode(body.substring(sep + 1))
+            if (iv.size != GCM_IV_BYTES || ciphertext.size < GCM_TAG_BYTES) {
+                return SecretDecryptResult.PermanentlyInvalid(null)
+            }
+            val key = keyProvider.getOrCreateKey()
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+            SecretDecryptResult.Success(String(cipher.doFinal(ciphertext), Charsets.UTF_8))
+        } catch (err: Throwable) {
+            if (isPermanentInvalidation(err) || err is IllegalArgumentException) {
+                SecretDecryptResult.PermanentlyInvalid(err)
+            } else {
+                SecretDecryptResult.Failed(err)
+            }
+        }
+    }
+
+    private fun encryptWithKey(plaintext: String, key: SecretKey): String {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, key)
         val iv = cipher.iv
@@ -95,22 +172,19 @@ class SecretBox(
         return "$PREFIX_V1_GCM${encoder.encodeToString(iv)}:${encoder.encodeToString(ciphertext)}"
     }
 
-    fun decrypt(payload: String): String? {
-        if (!isEncrypted(payload)) return null
-        return runCatching {
-            val body = payload.removePrefix(PREFIX_V1_GCM)
-            val sep = body.indexOf(':')
-            if (sep <= 0 || sep >= body.lastIndex) return@runCatching null
-            val decoder = Base64.getDecoder()
-            val iv = decoder.decode(body.substring(0, sep))
-            val ciphertext = decoder.decode(body.substring(sep + 1))
-            if (iv.size != GCM_IV_BYTES || ciphertext.size < GCM_TAG_BYTES) return@runCatching null
-            val key = keyProvider.getOrCreateKey()
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
-            String(cipher.doFinal(ciphertext), Charsets.UTF_8)
-        }.getOrNull()
-    }
+    private fun isRecoverableKeyCorruption(err: Throwable): Boolean =
+        err is KeyPermanentlyInvalidatedException ||
+            err is InvalidKeyException ||
+            err is UnrecoverableKeyException ||
+            err is KeyStoreException ||
+            err is ProviderException ||
+            err is GeneralSecurityException
+
+    private fun isPermanentInvalidation(err: Throwable): Boolean =
+        err is AEADBadTagException ||
+            err is KeyPermanentlyInvalidatedException ||
+            err is InvalidKeyException ||
+            err is UnrecoverableKeyException
 
     companion object {
         const val PREFIX_V1_GCM = "v1:gcm:"
@@ -254,11 +328,31 @@ class ConfigStore(
         val raw = prefs.getString(key, null)?.trim()
         if (raw.isNullOrEmpty()) return ""
         if (secretBox.isEncrypted(raw)) {
-            return secretBox.decrypt(raw)?.trim().orEmpty()
+            return when (val outcome = secretBox.decryptDetailed(raw)) {
+                is SecretDecryptResult.Success -> outcome.plaintext.trim()
+                is SecretDecryptResult.PermanentlyInvalid -> {
+                    prefs.edit().remove(key).apply()
+                    runCatching {
+                        Log.w(TAG, "Cleared undecryptable stale ciphertext for $key", outcome.cause)
+                    }
+                    ""
+                }
+                is SecretDecryptResult.Failed -> {
+                    runCatching {
+                        Log.w(TAG, "Failed to decrypt secret for $key", outcome.cause)
+                    }
+                    ""
+                }
+            }
         }
         // Transparent one-time migration of legacy plaintext secret in SharedPreferences.
         runCatching { secretBox.encrypt(raw) }
             .onSuccess { encrypted -> prefs.edit().putString(key, encrypted).apply() }
+            .onFailure { err ->
+                runCatching {
+                    Log.w(TAG, "Deferred legacy secret migration for $key due to encryption error", err)
+                }
+            }
         return raw
     }
 
@@ -268,11 +362,18 @@ class ConfigStore(
             prefs.edit().remove(key).apply()
             return
         }
-        val persisted = runCatching { secretBox.encrypt(cleaned) }.getOrElse { cleaned }
-        prefs.edit().putString(key, persisted).apply()
+        val encrypted = runCatching { secretBox.encrypt(cleaned) }.getOrElse { err ->
+            // Fail closed: NEVER persist plaintext API keys when encryption fails.
+            runCatching {
+                Log.w(TAG, "Refusing to persist plaintext secret for $key after encryption failure", err)
+            }
+            return
+        }
+        prefs.edit().putString(key, encrypted).apply()
     }
 
     companion object {
+        private const val TAG = "ConfigStore"
         private const val PREFS_NAME = "skydive_config"
         const val KEY_API_KEY = "api_key"
         const val KEY_GROQ_API_KEY = "groq_api_key"

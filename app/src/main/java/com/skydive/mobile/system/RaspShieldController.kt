@@ -195,12 +195,21 @@ class RaspShieldController(
             RaspShieldProfile.BANKING_SHIELDED -> MINIMAL_EVENT_TYPES
         }
 
-        // Apply dynamic flag stripping/restoration whenever profile changes or banking state toggles.
+        // Apply dynamic flag stripping/restoration whenever profile changes or applied flags/events drifted.
+        var appliedFlags = currentState.appliedFlags
+        var appliedEventTypes = currentState.appliedEventTypes
+        var effectiveProfile = targetProfile
         if (currentState.profile != targetProfile ||
             currentState.appliedFlags != targetFlags ||
             currentState.appliedEventTypes != targetEventTypes
         ) {
-            serviceFlagBridge.applyProfile(targetFlags, targetEventTypes)
+            if (serviceFlagBridge.applyProfile(targetFlags, targetEventTypes)) {
+                appliedFlags = targetFlags
+                appliedEventTypes = targetEventTypes
+            } else {
+                // Keep previous appliedFlags/appliedEventTypes so failed restores are retried on next call.
+                effectiveProfile = currentState.profile
+            }
         }
 
         // Detach overlay immediately on banking apps; re-attach when safely off banking apps.
@@ -239,12 +248,12 @@ class RaspShieldController(
 
         val nextState = RaspShieldState(
             tier = effectiveTier,
-            profile = targetProfile,
+            profile = effectiveProfile,
             currentPackage = normalizedPkg,
             bankingDetected = isBanking,
             overlayDetached = overlayDetached,
-            appliedFlags = targetFlags,
-            appliedEventTypes = targetEventTypes,
+            appliedFlags = appliedFlags,
+            appliedEventTypes = appliedEventTypes,
             tierBServiceRemoved = tierBRemoved,
             componentDisableAttempted = false,
         )

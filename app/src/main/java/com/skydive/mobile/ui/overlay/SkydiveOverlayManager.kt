@@ -46,13 +46,17 @@ import com.skydive.mobile.ui.BiometricConfirmActivity
 import com.skydive.mobile.ui.MainActivity
 import com.skydive.mobile.ui.components.AeroHaptics
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.math.PI
@@ -232,6 +236,7 @@ class SkydiveOverlayManager(
         attached = false
         suspendedForActuation = false
         interactiveBoundsRef.set(emptyList())
+        BiometricApprovalRegistry.clearAll()
     }
 
     override fun renderSnapshot(snapshot: SessionSnapshot) {
@@ -349,6 +354,9 @@ class SkydiveOverlayManager(
         val wm = windowManager ?: return
 
         val state = snapshot.state
+        if (state !is AgentState.AwaitingConfirm && BiometricApprovalRegistry.pendingCount() > 0) {
+            BiometricApprovalRegistry.clearAll()
+        }
         val isActivelyRunning = when (state) {
             is AgentState.Listening -> state.isMicActive
             is AgentState.Thinking,
@@ -1111,6 +1119,8 @@ class SkydiveOverlayManager(
         val buttonRow = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
         }
+        var approveSubmitted = false
+        lateinit var approveBtn: TextView
         val cancelBtn = makeCardActionButton(
             ctx = ctx,
             label = "CANCEL",
@@ -1118,23 +1128,34 @@ class SkydiveOverlayManager(
             textColor = COLOR_TEXT_PRIMARY,
             strokeColor = COLOR_BORDER_SUBTLE,
         ) {
+            approveSubmitted = true
+            approveBtn.isEnabled = false
             BiometricApprovalRegistry.cancel(request.id)
             onCancelConfirm()
         }
-        val approveBtn = makeCardActionButton(
+        approveBtn = makeCardActionButton(
             ctx = ctx,
             label = "APPROVE",
             fillColor = COLOR_ACCENT_ACTING,
             textColor = COLOR_ISLAND_BLACK,
             strokeColor = Color.parseColor("#34D399"),
         ) {
+            if (approveSubmitted) return@makeCardActionButton
+            approveSubmitted = true
+            approveBtn.isEnabled = false
+            approveBtn.alpha = 0.55f
             if (request.requiresBiometric) {
-                BiometricConfirmActivity.launch(
+                val launched = BiometricConfirmActivity.launch(
                     context = ctx,
                     request = request,
                     onApproved = onApproveConfirm,
                     onDenied = onCancelConfirm,
                 )
+                if (!launched && !BiometricApprovalRegistry.hasActive(request.id)) {
+                    approveSubmitted = false
+                    approveBtn.isEnabled = true
+                    approveBtn.alpha = 1f
+                }
             } else {
                 onApproveConfirm()
             }
@@ -1426,13 +1447,20 @@ class SkydiveOverlayManager(
             return
         }
         suspendCancellableCoroutine<Unit> { cont ->
-            val posted = mainHandler.post {
+            val cancelled = AtomicBoolean(false)
+            val runnable = Runnable {
+                if (cancelled.get()) return@Runnable
                 try {
                     block()
                 } finally {
                     if (cont.isActive) cont.resume(Unit)
                 }
             }
+            cont.invokeOnCancellation {
+                cancelled.set(true)
+                mainHandler.removeCallbacks(runnable)
+            }
+            val posted = mainHandler.post(runnable)
             if (!posted && cont.isActive) {
                 cont.resume(Unit)
             }
@@ -1808,9 +1836,14 @@ class OverlaySuspensionController(
     private val onDetachForSuspend: suspend () -> Unit,
     private val onReattachAfterSuspend: suspend () -> Unit,
     private val delayFn: suspend (Long) -> Unit = { delay(it) },
+    private val monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     private val gateMutex = Mutex()
     private val depth = AtomicInteger(0)
+    private val suspensionEpoch = AtomicLong(0L)
+
+    @Volatile
+    private var settleDeadlineMs: Long = 0L
 
     fun currentSuspendDepth(): Int = depth.get()
 
@@ -1818,28 +1851,59 @@ class OverlaySuspensionController(
         settleMs: Long = 35L,
         block: suspend () -> T,
     ): T {
-        val shouldSettle = gateMutex.withLock {
-            val newDepth = depth.incrementAndGet()
-            if (newDepth == 1) {
-                onDetachForSuspend()
-                true
-            } else {
-                false
-            }
-        }
+        // Do not detach if caller was already cancelled before entering.
+        currentCoroutineContext().ensureActive()
 
+        var acquired = false
         try {
-            if (shouldSettle && settleMs > 0L) {
-                delayFn(settleMs)
+            val (waitMs, epoch) = withContext(NonCancellable) {
+                gateMutex.withLock {
+                    val newDepth = depth.incrementAndGet()
+                    acquired = true
+                    if (newDepth == 1) {
+                        try {
+                            onDetachForSuspend()
+                        } catch (t: Throwable) {
+                            val remaining = depth.decrementAndGet()
+                            acquired = false
+                            if (remaining <= 0) {
+                                depth.set(0)
+                                settleDeadlineMs = 0L
+                            }
+                            throw t
+                        }
+                        val nextEpoch = suspensionEpoch.incrementAndGet()
+                        val safeSettle = settleMs.coerceAtLeast(0L)
+                        settleDeadlineMs = if (safeSettle > 0L) monotonicClockMs() + safeSettle else 0L
+                        safeSettle to nextEpoch
+                    } else {
+                        val currentEpoch = suspensionEpoch.get()
+                        val remainingSettle = (settleDeadlineMs - monotonicClockMs()).coerceAtLeast(0L)
+                        remainingSettle to currentEpoch
+                    }
+                }
+            }
+
+            // Re-check cancellation now that we are back in the caller's cancellable context.
+            currentCoroutineContext().ensureActive()
+
+            if (waitMs > 0L) {
+                delayFn(waitMs)
+                if (suspensionEpoch.get() == epoch) {
+                    settleDeadlineMs = 0L
+                }
             }
             return block()
         } finally {
-            withContext(NonCancellable) {
-                gateMutex.withLock {
-                    val remaining = depth.decrementAndGet()
-                    if (remaining <= 0) {
-                        depth.set(0)
-                        onReattachAfterSuspend()
+            if (acquired) {
+                withContext(NonCancellable) {
+                    gateMutex.withLock {
+                        val remaining = depth.decrementAndGet()
+                        if (remaining <= 0) {
+                            depth.set(0)
+                            settleDeadlineMs = 0L
+                            onReattachAfterSuspend()
+                        }
                     }
                 }
             }

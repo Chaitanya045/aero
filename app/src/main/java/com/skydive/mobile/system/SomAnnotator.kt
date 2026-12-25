@@ -238,12 +238,13 @@ object SomAnnotator {
             return rawJpeg
         }
 
-        return runCatching {
+        val fallback = if (hasMasks) ByteArray(0) else rawJpeg
+        return try {
             val decodeOpts = BitmapFactory.Options().apply {
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
             val decoded = BitmapFactory.decodeByteArray(rawJpeg, 0, rawJpeg.size, decodeOpts)
-                ?: return@runCatching rawJpeg
+                ?: return fallback
             try {
                 val encoded = processBitmapSinglePass(
                     source = decoded,
@@ -253,13 +254,17 @@ object SomAnnotator {
                     overlayBounds = overlayBounds,
                     piiRedactionRects = piiRedactionRects,
                 )
-                if (encoded.isNotEmpty()) encoded else rawJpeg
+                if (encoded.isNotEmpty()) encoded else fallback
             } finally {
                 if (!decoded.isRecycled) {
                     decoded.recycle()
                 }
             }
-        }.getOrDefault(rawJpeg)
+        } catch (_: OutOfMemoryError) {
+            fallback
+        } catch (_: Throwable) {
+            fallback
+        }
     }
 
     private fun drawSomAnnotations(canvas: Canvas, plan: SinglePassRenderPlan) {

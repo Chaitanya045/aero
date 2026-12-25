@@ -153,6 +153,20 @@ class SafetyGate {
             return SafetyDecision.Allow
         }
 
+        // 3b-ii. Privileged Android Settings panel launched by appName (deepLinkUri == null).
+        if (action is UiAction.OpenApp && action.deepLinkUri.isNullOrBlank()) {
+            resolvePrivilegedSettingsAppName(action.appName)?.let { privilegedAction ->
+                return SafetyDecision.RequireConfirm(
+                    buildDeepLinkConfirmRequest(
+                        action = action,
+                        snapshot = snapshot,
+                        uri = privilegedAction,
+                        category = IrreversibleCategory.PERMISSION_OR_SYSTEM,
+                    ),
+                )
+            }
+        }
+
         // Non-mutating or pure navigation actions (and non-submitting TypeText) do not require confirmation.
         if (!requiresIrreversibleCheck(action)) {
             return SafetyDecision.Allow
@@ -324,9 +338,11 @@ class SafetyGate {
         if (trimmed.any { it.isWhitespace() || it.isISOControl() }) return true
 
         val lower = trimmed.lowercase(Locale.ROOT)
-        if (lower.startsWith("javascript:") ||
+        if (lower.startsWith("intent:") ||
+            lower.startsWith("javascript:") ||
             lower.startsWith("file:") ||
-            lower.startsWith("content:")
+            lower.startsWith("content:") ||
+            lower.startsWith("android.intent.")
         ) {
             return true
         }
@@ -364,6 +380,31 @@ class SafetyGate {
         if (!STRICT_ANDROID_SETTINGS_REGEX.matches(trimmed)) return false
         val actionSuffix = trimmed.removePrefix("android.settings.")
         return actionSuffix !in SAFE_ANDROID_SETTINGS_ACTIONS
+    }
+
+    private fun resolvePrivilegedSettingsAppName(appName: String): String? {
+        val normalized = PiiRedactor.stripInvisibleChars(appName)
+            .trim()
+            .lowercase(Locale.ROOT)
+            .replace(WHITESPACE_REGEX, " ")
+        if (normalized.isEmpty()) return null
+        return when {
+            normalized == "accessibility settings" || (normalized.contains("accessibility") && normalized.contains("settings")) ->
+                "android.settings.ACCESSIBILITY_SETTINGS"
+            normalized == "security settings" || (normalized.contains("security") && normalized.contains("settings")) ->
+                "android.settings.SECURITY_SETTINGS"
+            normalized == "privacy settings" || (normalized.contains("privacy") && normalized.contains("settings")) ->
+                "android.settings.PRIVACY_SETTINGS"
+            normalized == "app settings" || normalized == "apps settings" || normalized == "application settings" ->
+                "android.settings.APPLICATION_SETTINGS"
+            normalized == "developer options" || normalized == "developer settings" || (normalized.contains("developer") && normalized.contains("settings")) ->
+                "android.settings.APPLICATION_DEVELOPMENT_SETTINGS"
+            normalized == "device admin" || normalized == "device admin settings" || normalized == "device administrator" ->
+                "android.settings.DEVICE_ADMIN_SETTINGS"
+            normalized == "location settings" || (normalized.contains("location") && normalized.contains("settings")) ->
+                "android.settings.LOCATION_SOURCE_SETTINGS"
+            else -> null
+        }
     }
 
     private fun checkSelfClick(
@@ -707,6 +748,7 @@ class SafetyGate {
             "DISPLAY_SETTINGS",
             "SOUND_SETTINGS",
             "BATTERY_SAVER_SETTINGS",
+            "INTERNAL_STORAGE_SETTINGS",
             "DATE_SETTINGS",
             "LOCALE_SETTINGS",
             "AIRPLANE_MODE_SETTINGS",

@@ -146,15 +146,38 @@ class IntentShortcutRunner(
             }
         }
 
-        // Fast-path: Android Settings panels
+        // Fast-path: Android Settings panels (validated through strict deep-link/settings gate).
         resolveSettingsPanel(normalized)?.let { (action, label) ->
-            val settingsIntent = Intent(action).apply {
+            val validation = validateDeepLink(
+                uriOrAction = action,
+                userConfirmed = userConfirmed,
+                biometricVerified = biometricVerified,
+            )
+            val allowed = when (validation) {
+                is DeepLinkValidationResult.Allowed -> validation
+                is DeepLinkValidationResult.Blocked -> {
+                    return ActionResult(
+                        succeeded = false,
+                        message = validation.reason,
+                        dispatchMs = elapsedSince(startedAt),
+                    )
+                }
+            }
+            if (deepLinkDispatcher != null) {
+                val ok = deepLinkDispatcher.invoke(allowed.normalizedUri, true, null)
+                return ActionResult(
+                    succeeded = ok,
+                    message = if (ok) "Opened $label" else "Unable to launch $label",
+                    dispatchMs = elapsedSince(startedAt),
+                )
+            }
+            val settingsIntent = Intent(allowed.normalizedUri).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             if (tryStart(settingsIntent)) {
                 return ActionResult(true, "Opened $label", elapsedSince(startedAt))
             }
-            if (action != Settings.ACTION_SETTINGS) {
+            if (allowed.normalizedUri != Settings.ACTION_SETTINGS) {
                 val fallbackSettings = Intent(Settings.ACTION_SETTINGS).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
@@ -317,7 +340,7 @@ class IntentShortcutRunner(
         normalized == "sound settings" || normalized == "volume settings" || (normalized.contains("sound") && normalized.contains("settings")) ->
             Settings.ACTION_SOUND_SETTINGS to "Sound Settings"
         normalized == "battery settings" || (normalized.contains("battery") && normalized.contains("settings")) ->
-            Intent.ACTION_POWER_USAGE_SUMMARY to "Battery Settings"
+            Settings.ACTION_BATTERY_SAVER_SETTINGS to "Battery Settings"
         normalized == "accessibility settings" || (normalized.contains("accessibility") && normalized.contains("settings")) ->
             Settings.ACTION_ACCESSIBILITY_SETTINGS to "Accessibility Settings"
         normalized == "storage settings" || (normalized.contains("storage") && normalized.contains("settings")) ->
@@ -330,6 +353,10 @@ class IntentShortcutRunner(
             Settings.ACTION_SECURITY_SETTINGS to "Security Settings"
         normalized == "app settings" || normalized == "apps settings" || normalized == "application settings" ->
             Settings.ACTION_APPLICATION_SETTINGS to "App Settings"
+        normalized == "developer options" || normalized == "developer settings" || (normalized.contains("developer") && normalized.contains("settings")) ->
+            Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS to "Developer Options"
+        normalized == "device admin" || normalized == "device admin settings" || normalized == "device administrator" ->
+            "android.settings.DEVICE_ADMIN_SETTINGS" to "Device Admin Settings"
         normalized == "settings" || normalized == "system settings" ->
             Settings.ACTION_SETTINGS to "Settings"
         else -> null
@@ -475,6 +502,7 @@ class IntentShortcutRunner(
             "DISPLAY_SETTINGS",
             "SOUND_SETTINGS",
             "BATTERY_SAVER_SETTINGS",
+            "INTERNAL_STORAGE_SETTINGS",
             "DATE_SETTINGS",
             "LOCALE_SETTINGS",
             "AIRPLANE_MODE_SETTINGS",

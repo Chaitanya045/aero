@@ -23,6 +23,7 @@ import com.skydive.mobile.system.SkydiveAccessibilityService
 import com.skydive.mobile.system.SkydiveImeService
 import com.skydive.mobile.system.VoiceCoordinator
 import com.skydive.mobile.system.WakeWordService
+import com.skydive.mobile.ui.BiometricApprovalRegistry
 import com.skydive.mobile.ui.ConfigStore
 import com.skydive.mobile.ui.FixtureActivity
 import com.skydive.mobile.ui.MainAppHost
@@ -84,6 +85,7 @@ class SkydiveApplication : Application(), MainAppHost {
             onWakeListening = { startVoiceListen() },
             onStopVoiceListen = { stopVoiceListen() },
             onCollapseToIdle = {
+                BiometricApprovalRegistry.clearAll()
                 voiceCoordinator.stopListening()
                 sessionController.collapseToIdle()
             },
@@ -141,6 +143,7 @@ class SkydiveApplication : Application(), MainAppHost {
             hardStop(reason)
         }
         SkydiveAccessibilityService.onSecureScreenDetected = { pkg, reason ->
+            BiometricApprovalRegistry.clearAll()
             sessionController.handleSecureScreen(pkg, reason)
         }
         SkydiveAccessibilityService.onServiceConnectionChanged = {
@@ -151,6 +154,7 @@ class SkydiveApplication : Application(), MainAppHost {
             refreshSystemStatus()
         }
         ScreenCaptureService.onSecureFrameDetected = {
+            BiometricApprovalRegistry.clearAll()
             val pkg = SkydiveAccessibilityService.instance
                 ?.currentForegroundPackage()
                 .orEmpty()
@@ -264,6 +268,7 @@ class SkydiveApplication : Application(), MainAppHost {
     }
 
     override fun hardStop(reason: String) {
+        BiometricApprovalRegistry.clearAll()
         voiceCoordinator.stopListening()
         voiceCoordinator.stopSpeaking()
         sessionController.hardStop(reason)
@@ -351,6 +356,7 @@ class SkydiveApplication : Application(), MainAppHost {
     }
 
     override fun cancelPendingConfirm() {
+        BiometricApprovalRegistry.clearAll()
         sessionController.cancelPendingConfirm()
     }
 

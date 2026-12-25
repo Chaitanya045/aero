@@ -215,7 +215,11 @@ class AndroidDeviceDriver(
         }
     }
 
-    override suspend fun executeAction(action: UiAction): ActionResult {
+    override suspend fun executeAction(
+        action: UiAction,
+        userConfirmed: Boolean,
+        biometricVerified: Boolean,
+    ): ActionResult {
         val startedAt = SystemClock.elapsedRealtime()
         val service = SkydiveAccessibilityService.instance
 
@@ -290,7 +294,12 @@ class AndroidDeviceDriver(
             }
 
             is UiAction.OpenApp -> {
-                intentShortcutRunner.openApp(action.appName, action.deepLinkUri)
+                intentShortcutRunner.openApp(
+                    appName = action.appName,
+                    deepLinkUri = action.deepLinkUri,
+                    userConfirmed = userConfirmed,
+                    biometricVerified = biometricVerified,
+                )
             }
 
             is UiAction.GoBack -> {
@@ -501,7 +510,7 @@ class AndroidDeviceDriver(
             piiRedactionRects = piiRedactionRects,
         )
         return VisualCaptureOutcome(
-            jpegBytes = processed,
+            jpegBytes = processed.takeIf { it.isNotEmpty() },
             meanLuma = latestFrame.meanLuma,
             frameHash = latestFrame.frameHash,
         )

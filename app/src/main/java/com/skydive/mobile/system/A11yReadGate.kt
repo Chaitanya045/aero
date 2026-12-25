@@ -63,17 +63,24 @@ class A11yReadGate<T>(
     }
 
     private class InFlightCall<T>(
+        val seq: Long,
         val future: CompletableFuture<T>,
+    )
+
+    private data class CachedEntry<T>(
+        val seq: Long,
+        val value: T?,
     )
 
     private val threadCounter = AtomicInteger(0)
     private val activeWorkerCount = AtomicInteger(0)
+    private val sequenceCounter = AtomicLong(0L)
     private val totalReads = AtomicLong(0L)
     private val cacheFallbacks = AtomicLong(0L)
     private val timeouts = AtomicLong(0L)
     private val poolRejections = AtomicLong(0L)
 
-    private val lastCached = AtomicReference<T?>(null)
+    private val lastCached = AtomicReference<CachedEntry<T>?>(null)
     private val inFlight = AtomicReference<InFlightCall<T>?>(null)
 
     private val executor: ThreadPoolExecutor = ThreadPoolExecutor(
@@ -162,14 +169,15 @@ class A11yReadGate<T>(
         return onTimedOut(call, startedAt)
     }
 
-    fun cachedValue(): T? = lastCached.get()
+    fun cachedValue(): T? = lastCached.get()?.value
 
     fun updateCache(value: T) {
-        lastCached.set(value)
+        updateCacheIfNewer(sequenceCounter.incrementAndGet(), value)
     }
 
     fun clearCache() {
-        lastCached.set(null)
+        val seq = sequenceCounter.incrementAndGet()
+        lastCached.set(CachedEntry(seq, null))
     }
 
     fun activeWorkersCount(): Int = activeWorkerCount.get()
@@ -193,14 +201,15 @@ class A11yReadGate<T>(
             if (existing != null && !existing.future.isDone) {
                 return existing
             }
-            val candidate = InFlightCall(CompletableFuture<T>())
+            val callSeq = sequenceCounter.incrementAndGet()
+            val candidate = InFlightCall(callSeq, CompletableFuture<T>())
             if (inFlight.compareAndSet(existing, candidate)) {
                 try {
                     executor.execute {
                         activeWorkerCount.incrementAndGet()
                         try {
                             val result = readBlock()
-                            lastCached.set(result)
+                            updateCacheIfNewer(candidate.seq, result)
                             candidate.future.complete(result)
                         } catch (t: Throwable) {
                             candidate.future.completeExceptionally(t)
@@ -219,13 +228,25 @@ class A11yReadGate<T>(
         }
     }
 
+    private fun updateCacheIfNewer(seq: Long, value: T) {
+        while (true) {
+            val current = lastCached.get()
+            if (current != null && current.seq > seq) {
+                return
+            }
+            if (lastCached.compareAndSet(current, CachedEntry(seq, value))) {
+                return
+            }
+        }
+    }
+
     private fun onTimedOut(call: InFlightCall<T>, startedAt: Long): A11yReadResult<T> {
         timeouts.incrementAndGet()
         cacheFallbacks.incrementAndGet()
         // Detach the wedged call from single-flight so subsequent probes can try a fresh worker slot
         // while the wedged worker remains bounded within maxWorkers.
         inFlight.compareAndSet(call, null)
-        val cached = lastCached.get()
+        val cached = cachedValue()
         return A11yReadResult(
             value = cached,
             degraded = true,
@@ -237,7 +258,7 @@ class A11yReadGate<T>(
 
     private fun onReadFailure(error: Throwable, startedAt: Long): A11yReadResult<T> {
         cacheFallbacks.incrementAndGet()
-        val cached = lastCached.get()
+        val cached = cachedValue()
         return A11yReadResult(
             value = cached,
             degraded = true,
@@ -250,7 +271,7 @@ class A11yReadGate<T>(
 
     private fun buildPoolExhaustedFallback(startedAt: Long): A11yReadResult<T> {
         cacheFallbacks.incrementAndGet()
-        val cached = lastCached.get()
+        val cached = cachedValue()
         return A11yReadResult(
             value = cached,
             degraded = true,

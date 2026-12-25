@@ -19,6 +19,8 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object BiometricApprovalRegistry {
 
+    const val DEFAULT_TTL_MS = 120_000L
+
     data class PendingApproval(
         val requestId: String,
         val authToken: String,
@@ -29,21 +31,32 @@ object BiometricApprovalRegistry {
         val onApproved: () -> Unit,
         val onDenied: () -> Unit,
         val createdAtMs: Long,
-    )
+        val ttlMs: Long = DEFAULT_TTL_MS,
+    ) {
+        fun isExpired(nowMs: Long): Boolean = (nowMs - createdAtMs) > ttlMs
+    }
 
     private val pending = ConcurrentHashMap<String, PendingApproval>()
 
+    /**
+     * Registers a one-time approval entry for [request.id] with a bounded [ttlMs] (default 120s).
+     * If an unexpired active entry already exists for the same `request.id`, it is NOT overwritten
+     * and the active entry's token is returned so duplicate taps cannot invalidate an in-flight prompt.
+     */
     fun register(
         request: ConfirmRequest,
         onApproved: () -> Unit,
         onDenied: () -> Unit,
         nowMs: Long = System.currentTimeMillis(),
+        ttlMs: Long = DEFAULT_TTL_MS,
     ): String {
+        pruneExpired(nowMs)
+        val safeTtl = ttlMs.coerceAtLeast(1L)
         val token = UUID.randomUUID().toString()
         val subtitle = request.fields
             .joinToString(" · ") { "${it.first}: ${it.second}" }
             .ifBlank { request.appLabel }
-        pending[request.id] = PendingApproval(
+        val candidate = PendingApproval(
             requestId = request.id,
             authToken = token,
             appLabel = request.appLabel,
@@ -53,24 +66,63 @@ object BiometricApprovalRegistry {
             onApproved = onApproved,
             onDenied = onDenied,
             createdAtMs = nowMs,
+            ttlMs = safeTtl,
         )
-        return token
+        val active = pending.compute(request.id) { _, existing ->
+            if (existing != null && !existing.isExpired(nowMs)) {
+                existing
+            } else {
+                candidate
+            }
+        }
+        return active?.authToken ?: token
     }
 
-    fun peek(requestId: String, authToken: String): PendingApproval? {
+    fun hasActive(
+        requestId: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        if (requestId.isBlank()) return false
+        pruneExpired(nowMs)
+        val entry = pending[requestId] ?: return false
+        if (entry.isExpired(nowMs)) {
+            pending.remove(requestId, entry)
+            return false
+        }
+        return true
+    }
+
+    fun peek(
+        requestId: String,
+        authToken: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): PendingApproval? {
         if (requestId.isBlank() || authToken.isBlank()) return null
+        pruneExpired(nowMs)
         val entry = pending[requestId] ?: return null
+        if (entry.isExpired(nowMs)) {
+            pending.remove(requestId, entry)
+            return null
+        }
         return if (entry.authToken == authToken) entry else null
     }
 
-    fun completeApproved(requestId: String, authToken: String): Boolean {
-        val entry = takeVerified(requestId, authToken) ?: return false
+    fun completeApproved(
+        requestId: String,
+        authToken: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        val entry = takeVerified(requestId, authToken, nowMs) ?: return false
         entry.onApproved()
         return true
     }
 
-    fun completeDenied(requestId: String, authToken: String): Boolean {
-        val entry = takeVerified(requestId, authToken) ?: return false
+    fun completeDenied(
+        requestId: String,
+        authToken: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        val entry = takeVerified(requestId, authToken, nowMs) ?: return false
         entry.onDenied()
         return true
     }
@@ -80,15 +132,37 @@ object BiometricApprovalRegistry {
         return pending.remove(requestId) != null
     }
 
-    fun pendingCount(): Int = pending.size
+    fun pruneExpired(nowMs: Long = System.currentTimeMillis()): Int {
+        var removed = 0
+        for ((id, entry) in pending.entries) {
+            if (entry.isExpired(nowMs) && pending.remove(id, entry)) {
+                removed++
+            }
+        }
+        return removed
+    }
+
+    fun pendingCount(nowMs: Long = System.currentTimeMillis()): Int {
+        pruneExpired(nowMs)
+        return pending.size
+    }
 
     fun clearAll() {
         pending.clear()
     }
 
-    private fun takeVerified(requestId: String, authToken: String): PendingApproval? {
+    private fun takeVerified(
+        requestId: String,
+        authToken: String,
+        nowMs: Long,
+    ): PendingApproval? {
         if (requestId.isBlank() || authToken.isBlank()) return null
+        pruneExpired(nowMs)
         val current = pending[requestId] ?: return null
+        if (current.isExpired(nowMs)) {
+            pending.remove(requestId, current)
+            return null
+        }
         if (current.authToken != authToken) return null
         return if (pending.remove(requestId, current)) current else null
     }
@@ -109,9 +183,29 @@ class BiometricConfirmActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        handleIncomingIntent(intent)
+    }
 
-        requestId = intent?.getStringExtra(EXTRA_REQUEST_ID).orEmpty()
-        authToken = intent?.getStringExtra(EXTRA_AUTH_TOKEN).orEmpty()
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val newRequestId = intent.getStringExtra(EXTRA_REQUEST_ID).orEmpty()
+        val newAuthToken = intent.getStringExtra(EXTRA_AUTH_TOKEN).orEmpty()
+        if (!resolved && newRequestId == requestId && newAuthToken == authToken) {
+            return
+        }
+        fallbackDialog?.dismiss()
+        fallbackDialog = null
+        if (!resolved && requestId.isNotBlank() && authToken.isNotBlank()) {
+            BiometricApprovalRegistry.completeDenied(requestId, authToken)
+        }
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(targetIntent: Intent?) {
+        requestId = targetIntent?.getStringExtra(EXTRA_REQUEST_ID).orEmpty()
+        authToken = targetIntent?.getStringExtra(EXTRA_AUTH_TOKEN).orEmpty()
+        resolved = false
 
         val entry = BiometricApprovalRegistry.peek(requestId, authToken)
         if (entry == null) {
@@ -222,6 +316,9 @@ class BiometricConfirmActivity : AppCompatActivity() {
             onApproved: () -> Unit,
             onDenied: () -> Unit,
         ): Boolean {
+            if (BiometricApprovalRegistry.hasActive(request.id)) {
+                return false
+            }
             val token = BiometricApprovalRegistry.register(
                 request = request,
                 onApproved = onApproved,

@@ -261,7 +261,11 @@ class AgentSessionController(
 
                 val t4Start = clockMs()
                 val result = try {
-                    driver.executeAction(actualAction)
+                    driver.executeAction(
+                        action = actualAction,
+                        userConfirmed = true,
+                        biometricVerified = ctx.request.requiresBiometric,
+                    )
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
