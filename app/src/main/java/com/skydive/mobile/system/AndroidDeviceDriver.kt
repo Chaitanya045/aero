@@ -13,19 +13,23 @@ import com.skydive.mobile.core.model.OverlayRenderer
 import com.skydive.mobile.core.model.ScreenSnapshot
 import com.skydive.mobile.core.model.ScrollDirection
 import com.skydive.mobile.core.model.UiAction
+import com.skydive.mobile.core.model.UiNode
 import com.skydive.mobile.core.model.UiRect
+import com.skydive.mobile.core.safety.PiiRedactor
 import kotlinx.coroutines.delay
 import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Concrete Android implementation of [DeviceDriver] bridging Accessibility eyes/hands,
- * MediaProjection screenshots, ToolCUA Intent shortcuts, VoiceCoordinator, and overlays.
+ * API 30+ `takeScreenshot()` + MediaProjection fallback, single-pass PII-masked SoM vision,
+ * atomic overlay suspension, ToolCUA Intent shortcuts, VoiceCoordinator, and overlays.
  */
 class AndroidDeviceDriver(
     private val context: Context,
     private val intentShortcutRunner: IntentShortcutRunner = IntentShortcutRunner(context.applicationContext ?: context),
     private val voiceCoordinator: AudioCoordinator = VoiceCoordinator(context.applicationContext ?: context),
     private val overlayRenderer: OverlayRenderer? = null,
+    private val piiRedactor: PiiRedactor = PiiRedactor(),
 ) : DeviceDriver {
 
     private val appContext = context.applicationContext ?: context
@@ -35,51 +39,110 @@ class AndroidDeviceDriver(
     @Volatile
     private var packageBeforeLastAction: String? = null
 
+    @Volatile
+    private var lastCapturedNodes: List<UiNode> = emptyList()
+
     override suspend fun captureSnapshot(includeScreenshot: Boolean): ScreenSnapshot {
         val generation = generationCounter.incrementAndGet()
         val (screenWidth, screenHeight) = readDisplayDimensions()
+        val service = SkydiveAccessibilityService.instance
 
-        val (packageName, nodes, hasSensitiveNode) =
-            SkydiveAccessibilityService.instance?.captureUiNodes()
-                ?: Triple("", emptyList(), false)
-
-        val latestFrame = ScreenCaptureService.latestFrame()
-        val meanLuma = latestFrame?.meanLuma
-        val isSecureFrame = meanLuma != null && meanLuma < SECURE_LUMA_THRESHOLD
-        val isSecureScreen = hasSensitiveNode || isSecureFrame
+        val hierarchy = service?.captureUiHierarchy(screenWidth, screenHeight)
+            ?: CapturedHierarchy(packageName = "", nodes = emptyList(), hasSensitiveNode = false)
+        lastCapturedNodes = hierarchy.nodes
 
         val overlayBounds = activeOverlayRenderer()?.currentInteractiveBounds().orEmpty()
+        val baseSnapshot = ScreenSnapshot(
+            generation = generation,
+            timestampMs = System.currentTimeMillis(),
+            packageName = hierarchy.packageName,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            nodes = hierarchy.nodes,
+            isSecureScreen = hierarchy.hasSensitiveNode,
+            overlayExclusionBounds = overlayBounds,
+            degraded = hierarchy.degraded,
+        )
+
+        val redacted = piiRedactor.redact(baseSnapshot)
+        val latestProjectionFrame = ScreenCaptureService.latestFrame()
+        var meanLuma: Double? = latestProjectionFrame?.meanLuma
+        var frameHash: Long? = latestProjectionFrame?.frameHash
+        var isSecureScreen = hierarchy.hasSensitiveNode ||
+            (meanLuma != null && meanLuma < SECURE_LUMA_THRESHOLD)
 
         val jpegBytes = if (includeScreenshot && !isSecureScreen) {
-            val rawJpeg = latestFrame?.jpegBytes?.takeIf { it.isNotEmpty() }
-            if (rawJpeg != null && nodes.isNotEmpty()) {
-                SomAnnotator.annotateJpeg(
-                    rawJpeg = rawJpeg,
-                    nodes = nodes,
-                    screenWidth = screenWidth,
-                    screenHeight = screenHeight,
-                    overlayBounds = overlayBounds,
-                )
+            val visual = captureSinglePassVisualInternal(
+                service = service,
+                nodes = redacted.snapshot.nodes,
+                screenWidth = screenWidth,
+                screenHeight = screenHeight,
+                overlayBounds = overlayBounds,
+                piiRedactionRects = redacted.redactionRects,
+            )
+            if (visual.secureBlocked) {
+                isSecureScreen = true
+                null
             } else {
-                rawJpeg
+                visual.meanLuma?.let { meanLuma = it }
+                visual.frameHash?.let { frameHash = it }
+                visual.jpegBytes
             }
         } else {
             null
         }
 
-        return ScreenSnapshot(
-            generation = generation,
+        return redacted.snapshot.copy(
+            jpegBytes = jpegBytes,
+            meanLuma = meanLuma,
+            frameHash = frameHash,
+            isSecureScreen = isSecureScreen,
+        )
+    }
+
+    override suspend fun captureOnDemandVisual(snapshot: ScreenSnapshot?): ByteArray? {
+        val service = SkydiveAccessibilityService.instance
+        val (screenWidth, screenHeight) = if (snapshot != null && snapshot.screenWidth > 0 && snapshot.screenHeight > 0) {
+            snapshot.screenWidth to snapshot.screenHeight
+        } else {
+            readDisplayDimensions()
+        }
+        val nodes = snapshot?.nodes ?: lastCapturedNodes
+        if (snapshot?.isSecureScreen == true) return null
+
+        val tempSnapshot = snapshot ?: ScreenSnapshot(
+            generation = generationCounter.get(),
             timestampMs = System.currentTimeMillis(),
-            packageName = packageName,
+            packageName = service?.currentForegroundPackage().orEmpty(),
             screenWidth = screenWidth,
             screenHeight = screenHeight,
             nodes = nodes,
-            jpegBytes = jpegBytes,
-            meanLuma = meanLuma,
-            frameHash = latestFrame?.frameHash,
-            isSecureScreen = isSecureScreen,
-            overlayExclusionBounds = overlayBounds,
         )
+        val redacted = piiRedactor.redact(tempSnapshot)
+        val overlayBounds = activeOverlayRenderer()?.currentInteractiveBounds().orEmpty()
+        val outcome = captureSinglePassVisualInternal(
+            service = service,
+            nodes = redacted.snapshot.nodes,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            overlayBounds = overlayBounds,
+            piiRedactionRects = redacted.redactionRects,
+        )
+        return if (outcome.secureBlocked) null else outcome.jpegBytes
+    }
+
+    override suspend fun hideKeyboard(): Boolean =
+        SkydiveAccessibilityService.instance?.hideKeyboard() ?: false
+
+    override suspend fun refreshWebView(): Boolean =
+        SkydiveAccessibilityService.instance?.refreshWebView() ?: false
+
+    override suspend fun clickNode(nodeId: Int): ActionResult {
+        val startedAt = SystemClock.elapsedRealtime()
+        val service = SkydiveAccessibilityService.instance ?: return accessibilityUnavailableResult(startedAt)
+        return withOverlaySuspendedIfAttached {
+            service.clickNode(nodeId)
+        }
     }
 
     override suspend fun waitForUiSettle(action: UiAction) {
@@ -167,7 +230,9 @@ class AndroidDeviceDriver(
                 if (service == null) {
                     accessibilityUnavailableResult(startedAt)
                 } else {
-                    service.performTap(action.x, action.y)
+                    withOverlaySuspendedIfAttached {
+                        service.performTap(action.x, action.y, nodeId = action.nodeId)
+                    }
                 }
             }
 
@@ -175,7 +240,9 @@ class AndroidDeviceDriver(
                 if (service == null) {
                     accessibilityUnavailableResult(startedAt)
                 } else {
-                    service.performTap(action.x, action.y, action.durationMs)
+                    withOverlaySuspendedIfAttached {
+                        service.performTap(action.x, action.y, action.durationMs)
+                    }
                 }
             }
 
@@ -183,13 +250,15 @@ class AndroidDeviceDriver(
                 if (service == null) {
                     accessibilityUnavailableResult(startedAt)
                 } else {
-                    service.performSwipe(
-                        startX = action.startX,
-                        startY = action.startY,
-                        endX = action.endX,
-                        endY = action.endY,
-                        durationMs = action.durationMs,
-                    )
+                    withOverlaySuspendedIfAttached {
+                        service.performSwipe(
+                            startX = action.startX,
+                            startY = action.startY,
+                            endX = action.endX,
+                            endY = action.endY,
+                            durationMs = action.durationMs,
+                        )
+                    }
                 }
             }
 
@@ -197,33 +266,26 @@ class AndroidDeviceDriver(
                 if (service == null) {
                     accessibilityUnavailableResult(startedAt)
                 } else {
-                    val (w, h) = readDisplayDimensions()
-                    val fraction = action.amountFraction.coerceIn(0.15f, 0.85f)
-                    val cx = w / 2
-                    val cy = h / 2
-                    val dy = ((h * fraction) / 2f).toInt().coerceAtLeast(40)
-                    val dx = ((w * fraction) / 2f).toInt().coerceAtLeast(40)
-
-                    val (sx, sy, ex, ey) = when (action.direction) {
-                        ScrollDirection.DOWN -> listOf(cx, (cy + dy).coerceAtMost(h - 20), cx, (cy - dy).coerceAtLeast(20))
-                        ScrollDirection.UP -> listOf(cx, (cy - dy).coerceAtLeast(20), cx, (cy + dy).coerceAtMost(h - 20))
-                        ScrollDirection.RIGHT -> listOf((cx + dx).coerceAtMost(w - 20), cy, (cx - dx).coerceAtLeast(20), cy)
-                        ScrollDirection.LEFT -> listOf((cx - dx).coerceAtLeast(20), cy, (cx + dx).coerceAtMost(w - 20), cy)
+                    withOverlaySuspendedIfAttached {
+                        service.swipeSmart(
+                            direction = action.direction,
+                            amountFraction = action.amountFraction,
+                            nodes = lastCapturedNodes,
+                            durationMs = DEFAULT_SCROLL_DURATION_MS,
+                        )
                     }
-                    service.performSwipe(sx, sy, ex, ey, DEFAULT_SCROLL_DURATION_MS)
                 }
             }
 
             is UiAction.TypeText -> {
                 if (service == null) {
-                    // Still allow headless IME commit if active even if accessibility service isn't bound.
                     if (SkydiveImeService.isActive() && SkydiveImeService.commitAtomicText(action.text, action.submit)) {
                         ActionResult(true, "Committed text via headless IME", elapsedSince(startedAt))
                     } else {
                         accessibilityUnavailableResult(startedAt)
                     }
                 } else {
-                    service.performTypeText(action.text, action.submit, action.targetNodeId)
+                    service.typeInto(action.text, action.submit, action.targetNodeId)
                 }
             }
 
@@ -349,6 +411,114 @@ class AndroidDeviceDriver(
         voiceCoordinator.stopSpeaking()
     }
 
+    private data class VisualCaptureOutcome(
+        val jpegBytes: ByteArray?,
+        val meanLuma: Double? = null,
+        val frameHash: Long? = null,
+        val secureBlocked: Boolean = false,
+    )
+
+    private suspend fun captureSinglePassVisualInternal(
+        service: SkydiveAccessibilityService?,
+        nodes: List<UiNode>,
+        screenWidth: Int,
+        screenHeight: Int,
+        overlayBounds: List<UiRect>,
+        piiRedactionRects: List<UiRect>,
+    ): VisualCaptureOutcome {
+        // Primary on API 30+: AccessibilityService.takeScreenshot() inside atomic overlay suspension.
+        if (service != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val screenshotOutcome = withOverlaySuspendedIfAttached {
+                service.takeScreenshotBitmap(waitForThrottle = true)
+            }
+            when (screenshotOutcome) {
+                is ScreenshotOutcome.SecureBlocked -> {
+                    return VisualCaptureOutcome(jpegBytes = null, secureBlocked = true)
+                }
+                is ScreenshotOutcome.Success -> {
+                    val encoded = try {
+                        SomAnnotator.processBitmapSinglePass(
+                            source = screenshotOutcome.bitmap,
+                            nodes = nodes,
+                            screenWidth = screenWidth,
+                            screenHeight = screenHeight,
+                            overlayBounds = emptyList(), // Overlay was atomically suspended during capture.
+                            piiRedactionRects = piiRedactionRects,
+                        )
+                    } finally {
+                        if (!screenshotOutcome.bitmap.isRecycled) {
+                            screenshotOutcome.bitmap.recycle()
+                        }
+                    }
+                    if (encoded.isNotEmpty()) {
+                        return VisualCaptureOutcome(
+                            jpegBytes = encoded,
+                            meanLuma = screenshotOutcome.meanLuma,
+                            frameHash = screenshotOutcome.frameHash,
+                        )
+                    }
+                }
+                is ScreenshotOutcome.Throttled,
+                is ScreenshotOutcome.Unavailable,
+                -> Unit // Fall through cleanly to MediaProjection fallback.
+            }
+        }
+
+        // Fallback (API 28-29 or when takeScreenshot() is unavailable): MediaProjection raw bitmap single-pass.
+        val rawFallbackBitmap = ScreenCaptureService.latestRawBitmapCopy()
+        if (rawFallbackBitmap != null) {
+            val encoded = try {
+                SomAnnotator.processBitmapSinglePass(
+                    source = rawFallbackBitmap,
+                    nodes = nodes,
+                    screenWidth = screenWidth,
+                    screenHeight = screenHeight,
+                    overlayBounds = overlayBounds,
+                    piiRedactionRects = piiRedactionRects,
+                )
+            } finally {
+                if (!rawFallbackBitmap.isRecycled) {
+                    rawFallbackBitmap.recycle()
+                }
+            }
+            val frame = ScreenCaptureService.latestFrame()
+            return VisualCaptureOutcome(
+                jpegBytes = encoded.takeIf { it.isNotEmpty() },
+                meanLuma = frame?.meanLuma,
+                frameHash = frame?.frameHash,
+            )
+        }
+
+        // Final fallback: pre-encoded MediaProjection JPEG passed through PII-safe annotator.
+        val latestFrame = ScreenCaptureService.latestFrame()
+        val rawJpeg = latestFrame?.jpegBytes?.takeIf { it.isNotEmpty() } ?: return VisualCaptureOutcome(null)
+        val processed = SomAnnotator.annotateJpeg(
+            rawJpeg = rawJpeg,
+            nodes = nodes,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            overlayBounds = overlayBounds,
+            piiRedactionRects = piiRedactionRects,
+        )
+        return VisualCaptureOutcome(
+            jpegBytes = processed,
+            meanLuma = latestFrame.meanLuma,
+            frameHash = latestFrame.frameHash,
+        )
+    }
+
+    private suspend fun <T> withOverlaySuspendedIfAttached(
+        settleMs: Long = OVERLAY_SUSPEND_SETTLE_MS,
+        block: suspend () -> T,
+    ): T {
+        val renderer = activeOverlayRenderer()
+        return if (renderer != null) {
+            renderer.withOverlaySuspended(settleMs = settleMs, block = block)
+        } else {
+            block()
+        }
+    }
+
     private fun activeOverlayRenderer(): OverlayRenderer? =
         overlayRenderer ?: SkydiveAccessibilityService.overlayRenderer
 
@@ -388,5 +558,6 @@ class AndroidDeviceDriver(
     companion object {
         private const val SECURE_LUMA_THRESHOLD = 2.0
         private const val DEFAULT_SCROLL_DURATION_MS = 320L
+        private const val OVERLAY_SUSPEND_SETTLE_MS = 35L
     }
 }

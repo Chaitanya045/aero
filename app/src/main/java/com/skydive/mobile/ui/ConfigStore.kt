@@ -2,46 +2,165 @@ package com.skydive.mobile.ui
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import com.skydive.mobile.BuildConfig
 import com.skydive.mobile.core.model.CloudConfig
 import com.skydive.mobile.core.model.ExecutionMode
 import com.skydive.mobile.core.model.OpenCodeGoModels
 import com.skydive.mobile.core.model.SttBackend
+import java.security.KeyStore
+import java.util.Base64
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
-class ConfigStore(context: Context) {
+/**
+ * Pluggable symmetric key provider for [SecretBox], enabling hardware-backed AndroidKeyStore
+ * on devices and deterministic real AES-256-GCM testing on pure JVM without Android framework.
+ */
+interface SecretKeyProvider {
+    fun getOrCreateKey(): SecretKey
+}
 
-    private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+/**
+ * Android Keystore backed 256-bit AES/GCM key provider (API 28+, zero external Gradle deps).
+ */
+class AndroidKeyStoreSecretKeyProvider(
+    private val keyAlias: String = DEFAULT_KEY_ALIAS,
+) : SecretKeyProvider {
+    override fun getOrCreateKey(): SecretKey {
+        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        val existing = keyStore.getKey(keyAlias, null) as? SecretKey
+        if (existing != null) return existing
+
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        val spec = KeyGenParameterSpec.Builder(
+            keyAlias,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .setRandomizedEncryptionRequired(true)
+            .build()
+        generator.init(spec)
+        return generator.generateKey()
+    }
+
+    companion object {
+        const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        const val DEFAULT_KEY_ALIAS = "aero_config_secret_v1"
+    }
+}
+
+/**
+ * In-memory JCE AES-256 key provider used automatically on JVM unit tests when AndroidKeyStore
+ * is absent.
+ */
+class EphemeralAesKeyProvider(
+    private val presetKey: SecretKey? = null,
+) : SecretKeyProvider {
+    @Volatile
+    private var cachedKey: SecretKey? = presetKey
+
+    override fun getOrCreateKey(): SecretKey {
+        cachedKey?.let { return it }
+        return synchronized(this) {
+            cachedKey ?: KeyGenerator.getInstance("AES").apply { init(256) }.generateKey().also {
+                cachedKey = it
+            }
+        }
+    }
+}
+
+/**
+ * Lightweight AES-256-GCM authenticated encryption box (~60 LOC, zero extra Gradle deps).
+ * Uses Keystore/JCE-generated fresh 12-byte IVs per write and 128-bit authentication tags.
+ * Payload format: `v1:gcm:<base64_iv>:<base64_ciphertext_and_tag>`.
+ */
+class SecretBox(
+    private val keyProvider: SecretKeyProvider = defaultKeyProvider(),
+) {
+    fun isEncrypted(raw: String?): Boolean = raw != null && raw.startsWith(PREFIX_V1_GCM)
+
+    fun encrypt(plaintext: String): String {
+        val key = keyProvider.getOrCreateKey()
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        val iv = cipher.iv
+        val ciphertext = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+        val encoder = Base64.getEncoder()
+        return "$PREFIX_V1_GCM${encoder.encodeToString(iv)}:${encoder.encodeToString(ciphertext)}"
+    }
+
+    fun decrypt(payload: String): String? {
+        if (!isEncrypted(payload)) return null
+        return runCatching {
+            val body = payload.removePrefix(PREFIX_V1_GCM)
+            val sep = body.indexOf(':')
+            if (sep <= 0 || sep >= body.lastIndex) return@runCatching null
+            val decoder = Base64.getDecoder()
+            val iv = decoder.decode(body.substring(0, sep))
+            val ciphertext = decoder.decode(body.substring(sep + 1))
+            if (iv.size != GCM_IV_BYTES || ciphertext.size < GCM_TAG_BYTES) return@runCatching null
+            val key = keyProvider.getOrCreateKey()
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+            String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+        }.getOrNull()
+    }
+
+    companion object {
+        const val PREFIX_V1_GCM = "v1:gcm:"
+        private const val TRANSFORMATION = "AES/GCM/NoPadding"
+        private const val GCM_IV_BYTES = 12
+        private const val GCM_TAG_BITS = 128
+        private const val GCM_TAG_BYTES = 16
+
+        fun defaultKeyProvider(): SecretKeyProvider {
+            val hasAndroidKeyStore = runCatching {
+                KeyStore.getInstance(AndroidKeyStoreSecretKeyProvider.ANDROID_KEYSTORE).load(null)
+                true
+            }.getOrDefault(false)
+            return if (hasAndroidKeyStore) {
+                AndroidKeyStoreSecretKeyProvider()
+            } else {
+                EphemeralAesKeyProvider()
+            }
+        }
+    }
+}
+
+class ConfigStore(
+    private val prefs: SharedPreferences,
+    private val secretBox: SecretBox = SecretBox(),
+) {
+    constructor(context: Context) : this(
+        prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+        secretBox = SecretBox(),
+    )
 
     val hasBundledApiKey: Boolean
         get() = BuildConfig.DEFAULT_OPENCODE_GO_API_KEY.isNotBlank()
 
     val hasUserApiKeyOverride: Boolean
-        get() = !prefs.getString(KEY_API_KEY, null).isNullOrBlank()
+        get() = readSecret(KEY_API_KEY).isNotBlank()
 
     var apiKey: String
         get() {
-            val saved = prefs.getString(KEY_API_KEY, null)?.trim()
-            return if (!saved.isNullOrEmpty()) saved else BuildConfig.DEFAULT_OPENCODE_GO_API_KEY
+            val saved = readSecret(KEY_API_KEY)
+            return if (saved.isNotEmpty()) saved else BuildConfig.DEFAULT_OPENCODE_GO_API_KEY
         }
         set(value) {
-            val cleaned = value.trim()
-            if (cleaned.isEmpty()) {
-                prefs.edit().remove(KEY_API_KEY).apply()
-            } else {
-                prefs.edit().putString(KEY_API_KEY, cleaned).apply()
-            }
+            writeSecret(KEY_API_KEY, value)
         }
 
     var groqApiKey: String
-        get() = prefs.getString(KEY_GROQ_API_KEY, null)?.trim().orEmpty()
+        get() = readSecret(KEY_GROQ_API_KEY)
         set(value) {
-            val cleaned = value.trim()
-            if (cleaned.isEmpty()) {
-                prefs.edit().remove(KEY_GROQ_API_KEY).apply()
-            } else {
-                prefs.edit().putString(KEY_GROQ_API_KEY, cleaned).apply()
-            }
+            writeSecret(KEY_GROQ_API_KEY, value)
         }
 
     var sttBackend: SttBackend
@@ -131,10 +250,32 @@ class ConfigStore(context: Context) {
         groqApiKey = groqApiKey,
     )
 
+    private fun readSecret(key: String): String {
+        val raw = prefs.getString(key, null)?.trim()
+        if (raw.isNullOrEmpty()) return ""
+        if (secretBox.isEncrypted(raw)) {
+            return secretBox.decrypt(raw)?.trim().orEmpty()
+        }
+        // Transparent one-time migration of legacy plaintext secret in SharedPreferences.
+        runCatching { secretBox.encrypt(raw) }
+            .onSuccess { encrypted -> prefs.edit().putString(key, encrypted).apply() }
+        return raw
+    }
+
+    private fun writeSecret(key: String, value: String) {
+        val cleaned = value.trim()
+        if (cleaned.isEmpty()) {
+            prefs.edit().remove(key).apply()
+            return
+        }
+        val persisted = runCatching { secretBox.encrypt(cleaned) }.getOrElse { cleaned }
+        prefs.edit().putString(key, persisted).apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "skydive_config"
-        private const val KEY_API_KEY = "api_key"
-        private const val KEY_GROQ_API_KEY = "groq_api_key"
+        const val KEY_API_KEY = "api_key"
+        const val KEY_GROQ_API_KEY = "groq_api_key"
         private const val KEY_STT_BACKEND = "stt_backend"
         private const val KEY_BASE_URL = "base_url"
         private const val KEY_MODEL_ID = "model_id"

@@ -184,10 +184,12 @@ class SkydiveApplication : Application(), MainAppHost {
                         state is AgentState.Acting ||
                         (state is AgentState.Listening && state.isMicActive) -> {
                         WakeWordService.pauseForActiveSession()
+                        SkydiveAccessibilityService.instance?.onSessionActiveChanged(true)
                     }
 
                     state is AgentState.Idle ||
                         (state is AgentState.Listening && !state.isMicActive) -> {
+                        SkydiveAccessibilityService.instance?.onSessionActiveChanged(false)
                         if (configStore.wakeWordEnabled && WakeWordService.isRunning) {
                             WakeWordService.resumeAfterActiveSession()
                         }

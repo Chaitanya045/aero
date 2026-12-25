@@ -41,10 +41,20 @@ import com.skydive.mobile.core.model.OverlayRenderer
 import com.skydive.mobile.core.model.SessionSnapshot
 import com.skydive.mobile.core.model.StepLogEntry
 import com.skydive.mobile.core.model.UiRect
+import com.skydive.mobile.ui.BiometricApprovalRegistry
+import com.skydive.mobile.ui.BiometricConfirmActivity
 import com.skydive.mobile.ui.MainActivity
 import com.skydive.mobile.ui.components.AeroHaptics
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sin
@@ -90,6 +100,7 @@ class SkydiveOverlayManager(
     private var appContext: Context? = null
     private var windowManager: WindowManager? = null
     private var guideCanvasView: GuideCanvasView? = null
+    private var guideCanvasParams: WindowManager.LayoutParams? = null
     private var chromeContainer: FrameLayout? = null
     private var chromeParams: WindowManager.LayoutParams? = null
     private var activeOrbView: OrbIconView? = null
@@ -110,6 +121,12 @@ class SkydiveOverlayManager(
     private var fontSansBold: Typeface? = null
     private var fontMonoBold: Typeface? = null
     private var attached: Boolean = false
+    private var suspendedForActuation: Boolean = false
+
+    private val suspensionController = OverlaySuspensionController(
+        onDetachForSuspend = { suspendRunOnMain { detachForSuspendOnMain() } },
+        onReattachAfterSuspend = { suspendRunOnMain { reattachAfterSuspendOnMain() } },
+    )
 
     override fun attach(windowContext: Context) {
         runOnMain {
@@ -162,9 +179,11 @@ class SkydiveOverlayManager(
                 wm.addView(canvas, canvasParams)
                 wm.addView(container, interactiveParams)
                 guideCanvasView = canvas
+                guideCanvasParams = canvasParams
                 chromeContainer = container
                 chromeParams = interactiveParams
                 attached = true
+                suspendedForActuation = false
                 currentMode = ChromeMode.NONE
                 lastIdleWakeWordArmed = null
                 renderSnapshotInternal(lastSnapshot)
@@ -172,9 +191,11 @@ class SkydiveOverlayManager(
                 runCatching { wm.removeViewImmediate(canvas) }
                 runCatching { wm.removeViewImmediate(container) }
                 guideCanvasView = null
+                guideCanvasParams = null
                 chromeContainer = null
                 chromeParams = null
                 attached = false
+                suspendedForActuation = false
                 interactiveBoundsRef.set(emptyList())
             }
         }
@@ -198,6 +219,7 @@ class SkydiveOverlayManager(
             runCatching { wm?.removeViewImmediate(view) }
         }
         guideCanvasView = null
+        guideCanvasParams = null
         chromeContainer = null
         chromeParams = null
         activeOrbView = null
@@ -208,6 +230,7 @@ class SkydiveOverlayManager(
         lastIdleWakeWordArmed = null
         stepsDrawerExpanded = false
         attached = false
+        suspendedForActuation = false
         interactiveBoundsRef.set(emptyList())
     }
 
@@ -269,7 +292,57 @@ class SkydiveOverlayManager(
 
     override fun currentInteractiveBounds(): List<UiRect> = interactiveBoundsRef.get()
 
+    /**
+     * Atomically removes both overlay windows via `wm.removeViewImmediate()` for the duration of
+     * [block] using a re-entrant `suspendDepth` reference counter, settling [settleMs] (default 35ms)
+     * so captures, taps, and swipes never trigger `FLAG_WINDOW_IS_OBSCURED`, and guarantees
+     * main-thread re-attachment in `finally` (even on coroutine cancellation or exceptions).
+     */
+    override suspend fun <T> withOverlaySuspended(
+        settleMs: Long,
+        block: suspend () -> T,
+    ): T = suspensionController.withOverlaySuspended(settleMs = settleMs, block = block)
+
+    private fun detachForSuspendOnMain() {
+        if (!attached || suspendedForActuation) return
+        val wm = windowManager ?: return
+        suspendedForActuation = true
+        stopOrbPulse()
+        stopIdleDotPulse()
+        cancelSpringAnims()
+        guideCanvasView?.let { view ->
+            if (view.isAttachedToWindow) {
+                runCatching { wm.removeViewImmediate(view) }
+            }
+        }
+        chromeContainer?.let { view ->
+            if (view.isAttachedToWindow) {
+                runCatching { wm.removeViewImmediate(view) }
+            }
+        }
+        interactiveBoundsRef.set(emptyList())
+    }
+
+    private fun reattachAfterSuspendOnMain() {
+        if (!suspendedForActuation) return
+        suspendedForActuation = false
+        if (!attached) return
+        val wm = windowManager ?: return
+        val canvas = guideCanvasView
+        val canvasParams = guideCanvasParams
+        val container = chromeContainer
+        val containerParams = chromeParams
+        if (canvas != null && canvasParams != null && !canvas.isAttachedToWindow) {
+            runCatching { wm.addView(canvas, canvasParams) }
+        }
+        if (container != null && containerParams != null && !container.isAttachedToWindow) {
+            runCatching { wm.addView(container, containerParams) }
+        }
+        renderSnapshotInternal(lastSnapshot)
+    }
+
     private fun renderSnapshotInternal(snapshot: SessionSnapshot) {
+        if (suspendedForActuation) return
         val ctx = appContext ?: return
         val container = chromeContainer ?: return
         val params = chromeParams ?: return
@@ -1044,14 +1117,28 @@ class SkydiveOverlayManager(
             fillColor = COLOR_SURFACE_2,
             textColor = COLOR_TEXT_PRIMARY,
             strokeColor = COLOR_BORDER_SUBTLE,
-        ) { onCancelConfirm() }
+        ) {
+            BiometricApprovalRegistry.cancel(request.id)
+            onCancelConfirm()
+        }
         val approveBtn = makeCardActionButton(
             ctx = ctx,
             label = "APPROVE",
             fillColor = COLOR_ACCENT_ACTING,
             textColor = COLOR_ISLAND_BLACK,
             strokeColor = Color.parseColor("#34D399"),
-        ) { onApproveConfirm() }
+        ) {
+            if (request.requiresBiometric) {
+                BiometricConfirmActivity.launch(
+                    context = ctx,
+                    request = request,
+                    onApproved = onApproveConfirm,
+                    onDenied = onCancelConfirm,
+                )
+            } else {
+                onApproveConfirm()
+            }
+        }
 
         buttonRow.addView(
             cancelBtn,
@@ -1330,6 +1417,25 @@ class SkydiveOverlayManager(
             block()
         } else {
             mainHandler.post(block)
+        }
+    }
+
+    private suspend fun suspendRunOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+            return
+        }
+        suspendCancellableCoroutine<Unit> { cont ->
+            val posted = mainHandler.post {
+                try {
+                    block()
+                } finally {
+                    if (cont.isActive) cont.resume(Unit)
+                }
+            }
+            if (!posted && cont.isActive) {
+                cont.resume(Unit)
+            }
         }
     }
 
@@ -1685,5 +1791,58 @@ class SkydiveOverlayManager(
 
         fun withAlphaStatic(color: Int, alpha: Int): Int =
             Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color))
+    }
+}
+
+/**
+ * Pure-Kotlin re-entrant reference-counted suspension gate backing
+ * [SkydiveOverlayManager.withOverlaySuspended].
+ *
+ * Guarantees:
+ * - Transitions `0 -> 1` detach the overlay once and wait [settleMs] (default 35ms).
+ * - Nested/concurrent callers increment `suspendDepth` without double-detaching.
+ * - Transitions `1 -> 0` ALWAYS run under [NonCancellable] in `finally` so exceptions or
+ *   coroutine cancellations can never leave the overlay permanently detached.
+ */
+class OverlaySuspensionController(
+    private val onDetachForSuspend: suspend () -> Unit,
+    private val onReattachAfterSuspend: suspend () -> Unit,
+    private val delayFn: suspend (Long) -> Unit = { delay(it) },
+) {
+    private val gateMutex = Mutex()
+    private val depth = AtomicInteger(0)
+
+    fun currentSuspendDepth(): Int = depth.get()
+
+    suspend fun <T> withOverlaySuspended(
+        settleMs: Long = 35L,
+        block: suspend () -> T,
+    ): T {
+        val shouldSettle = gateMutex.withLock {
+            val newDepth = depth.incrementAndGet()
+            if (newDepth == 1) {
+                onDetachForSuspend()
+                true
+            } else {
+                false
+            }
+        }
+
+        try {
+            if (shouldSettle && settleMs > 0L) {
+                delayFn(settleMs)
+            }
+            return block()
+        } finally {
+            withContext(NonCancellable) {
+                gateMutex.withLock {
+                    val remaining = depth.decrementAndGet()
+                    if (remaining <= 0) {
+                        depth.set(0)
+                        onReattachAfterSuspend()
+                    }
+                }
+            }
+        }
     }
 }
