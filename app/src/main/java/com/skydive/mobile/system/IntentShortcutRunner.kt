@@ -10,17 +10,31 @@ import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
 import com.skydive.mobile.core.model.ActionResult
+import com.skydive.mobile.core.safety.PiiRedactor
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.min
 
+sealed interface DeepLinkValidationResult {
+    data class Allowed(
+        val normalizedUri: String,
+        val isSettingsAction: Boolean,
+    ) : DeepLinkValidationResult
+
+    data class Blocked(
+        val reason: String,
+    ) : DeepLinkValidationResult
+}
+
 /**
  * ToolCUA-style fast Android Intent launcher that bypasses multi-step launcher navigation,
  * supports YouTube search, Chrome/web URLs, Android Settings panels, fuzzy installed-app matching,
- * and installed-app vocabulary extraction for STT biasing.
+ * user-confirmed sensitive deep links (`upi:`, `tel:`, `sms:`, `mailto:`), and installed-app
+ * vocabulary extraction for STT biasing.
  */
 class IntentShortcutRunner(
     private val context: Context,
+    private val deepLinkDispatcher: ((uriOrAction: String, isSettingsAction: Boolean, preferredPackage: String?) -> Boolean)? = null,
 ) {
     @Volatile
     private var cachedAppNames: List<String> = emptyList()
@@ -28,25 +42,53 @@ class IntentShortcutRunner(
     @Volatile
     private var cachedAppNamesAtMs: Long = 0L
 
-    fun openApp(appName: String, deepLinkUri: String? = null): ActionResult {
+    fun openApp(
+        appName: String,
+        deepLinkUri: String? = null,
+        userConfirmed: Boolean = false,
+        biometricVerified: Boolean = false,
+    ): ActionResult {
         val startedAt = SystemClock.elapsedRealtime()
         val raw = appName.trim()
         val normalized = raw.lowercase(Locale.US)
 
         if (!deepLinkUri.isNullOrBlank()) {
-            val trimmed = deepLinkUri.trim()
-            if (!isSafeDeepLink(trimmed)) {
-                return ActionResult(
-                    succeeded = false,
-                    message = "Blocked unsafe URI scheme",
-                    dispatchMs = elapsedSince(startedAt),
-                )
+            val validation = validateDeepLink(
+                uriOrAction = deepLinkUri,
+                userConfirmed = userConfirmed,
+                biometricVerified = biometricVerified,
+            )
+            val allowed = when (validation) {
+                is DeepLinkValidationResult.Allowed -> validation
+                is DeepLinkValidationResult.Blocked -> {
+                    return ActionResult(
+                        succeeded = false,
+                        message = validation.reason,
+                        dispatchMs = elapsedSince(startedAt),
+                    )
+                }
             }
+
+            val trimmed = allowed.normalizedUri
             val lower = trimmed.lowercase(Locale.US)
             val preferYoutube = normalized.contains("youtube") || lower.contains("youtube.com")
             val preferChrome = normalized.contains("chrome")
 
-            if (lower.startsWith("http://") || lower.startsWith("https://")) {
+            if (deepLinkDispatcher != null) {
+                val preferredPkg = when {
+                    !allowed.isSettingsAction && (lower.startsWith("http://") || lower.startsWith("https://")) && preferYoutube -> YOUTUBE_PACKAGE
+                    !allowed.isSettingsAction && (lower.startsWith("http://") || lower.startsWith("https://")) && preferChrome -> CHROME_PACKAGE
+                    else -> null
+                }
+                val ok = deepLinkDispatcher.invoke(trimmed, allowed.isSettingsAction, preferredPkg)
+                return ActionResult(
+                    succeeded = ok,
+                    message = if (ok) "Opened deep link $trimmed" else "Unable to launch deep link $trimmed",
+                    dispatchMs = elapsedSince(startedAt),
+                )
+            }
+
+            if (!allowed.isSettingsAction && (lower.startsWith("http://") || lower.startsWith("https://"))) {
                 if (preferYoutube) {
                     val ytIntent = Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)).apply {
                         setPackage(YOUTUBE_PACKAGE)
@@ -67,7 +109,7 @@ class IntentShortcutRunner(
                 }
             }
 
-            val uriIntent = if (trimmed.startsWith("android.settings.")) {
+            val uriIntent = if (allowed.isSettingsAction) {
                 Intent(trimmed)
             } else {
                 Intent(Intent.ACTION_VIEW, Uri.parse(trimmed))
@@ -104,15 +146,38 @@ class IntentShortcutRunner(
             }
         }
 
-        // Fast-path: Android Settings panels
+        // Fast-path: Android Settings panels (validated through strict deep-link/settings gate).
         resolveSettingsPanel(normalized)?.let { (action, label) ->
-            val settingsIntent = Intent(action).apply {
+            val validation = validateDeepLink(
+                uriOrAction = action,
+                userConfirmed = userConfirmed,
+                biometricVerified = biometricVerified,
+            )
+            val allowed = when (validation) {
+                is DeepLinkValidationResult.Allowed -> validation
+                is DeepLinkValidationResult.Blocked -> {
+                    return ActionResult(
+                        succeeded = false,
+                        message = validation.reason,
+                        dispatchMs = elapsedSince(startedAt),
+                    )
+                }
+            }
+            if (deepLinkDispatcher != null) {
+                val ok = deepLinkDispatcher.invoke(allowed.normalizedUri, true, null)
+                return ActionResult(
+                    succeeded = ok,
+                    message = if (ok) "Opened $label" else "Unable to launch $label",
+                    dispatchMs = elapsedSince(startedAt),
+                )
+            }
+            val settingsIntent = Intent(allowed.normalizedUri).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             if (tryStart(settingsIntent)) {
                 return ActionResult(true, "Opened $label", elapsedSince(startedAt))
             }
-            if (action != Settings.ACTION_SETTINGS) {
+            if (allowed.normalizedUri != Settings.ACTION_SETTINGS) {
                 val fallbackSettings = Intent(Settings.ACTION_SETTINGS).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
@@ -275,7 +340,7 @@ class IntentShortcutRunner(
         normalized == "sound settings" || normalized == "volume settings" || (normalized.contains("sound") && normalized.contains("settings")) ->
             Settings.ACTION_SOUND_SETTINGS to "Sound Settings"
         normalized == "battery settings" || (normalized.contains("battery") && normalized.contains("settings")) ->
-            Intent.ACTION_POWER_USAGE_SUMMARY to "Battery Settings"
+            Settings.ACTION_BATTERY_SAVER_SETTINGS to "Battery Settings"
         normalized == "accessibility settings" || (normalized.contains("accessibility") && normalized.contains("settings")) ->
             Settings.ACTION_ACCESSIBILITY_SETTINGS to "Accessibility Settings"
         normalized == "storage settings" || (normalized.contains("storage") && normalized.contains("settings")) ->
@@ -288,6 +353,10 @@ class IntentShortcutRunner(
             Settings.ACTION_SECURITY_SETTINGS to "Security Settings"
         normalized == "app settings" || normalized == "apps settings" || normalized == "application settings" ->
             Settings.ACTION_APPLICATION_SETTINGS to "App Settings"
+        normalized == "developer options" || normalized == "developer settings" || (normalized.contains("developer") && normalized.contains("settings")) ->
+            Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS to "Developer Options"
+        normalized == "device admin" || normalized == "device admin settings" || normalized == "device administrator" ->
+            "android.settings.DEVICE_ADMIN_SETTINGS" to "Device Admin Settings"
         normalized == "settings" || normalized == "system settings" ->
             Settings.ACTION_SETTINGS to "Settings"
         else -> null
@@ -425,24 +494,151 @@ class IntentShortcutRunner(
 
         private val TOKEN_SPLIT_REGEX = Regex("[\\s._-]+")
         private val DOMAIN_PATTERN = Regex("^[a-z0-9-]+(\\.[a-z0-9-]+)+(/\\S*)?$")
-        private val SAFE_SETTINGS_ACTION_PATTERN = Regex("^android\\.settings\\.[A-Za-z0-9_.]+$")
+        private val STRICT_SETTINGS_ACTION_PATTERN = Regex("^android\\.settings\\.[A-Z0-9_]+$")
+
+        private val SAFE_SETTINGS_ACTIONS = setOf(
+            "WIFI_SETTINGS",
+            "BLUETOOTH_SETTINGS",
+            "DISPLAY_SETTINGS",
+            "SOUND_SETTINGS",
+            "BATTERY_SAVER_SETTINGS",
+            "INTERNAL_STORAGE_SETTINGS",
+            "DATE_SETTINGS",
+            "LOCALE_SETTINGS",
+            "AIRPLANE_MODE_SETTINGS",
+            "NFC_SETTINGS",
+            "CAST_SETTINGS",
+            "NIGHT_DISPLAY_SETTINGS",
+            "ZEN_MODE_SETTINGS",
+            "DATA_ROAMING_SETTINGS",
+            "WIRELESS_SETTINGS",
+            "SETTINGS",
+        )
+
+        /**
+         * Validates a deep-link URI or Android Settings action with strict injection defense:
+         * - Rejects control characters, whitespace, invisible/BiDi chars, `;reboot`, and
+         *   always-dangerous schemes (`intent:`, `javascript:`, `file:`, `content:`, `android.intent.action.*`).
+         * - Enforces strict `^android\.settings\.[A-Z0-9_]+$` regex on settings actions.
+         * - Allows benign `https://`, `http://`, `geo:`, and safe `android.settings.*` actions directly.
+         * - Allows sensitive `tel:`, `sms:`, `smsto:`, `mailto:` ONLY when [userConfirmed] is `true`.
+         * - Allows `upi:` and privileged `android.settings.*` actions ONLY when both
+         *   [userConfirmed] and [biometricVerified] are `true`.
+         */
+        fun validateDeepLink(
+            uriOrAction: String,
+            userConfirmed: Boolean = false,
+            biometricVerified: Boolean = false,
+        ): DeepLinkValidationResult {
+            if (uriOrAction.any { it.isISOControl() }) {
+                return DeepLinkValidationResult.Blocked("Blocked control characters in URI")
+            }
+            val trimmed = uriOrAction.trim()
+            if (trimmed.isEmpty()) {
+                return DeepLinkValidationResult.Blocked("Empty deep link URI")
+            }
+            if (trimmed.any { it.isWhitespace() }) {
+                return DeepLinkValidationResult.Blocked("Blocked whitespace in URI")
+            }
+            if (PiiRedactor.stripInvisibleChars(trimmed) != trimmed) {
+                return DeepLinkValidationResult.Blocked("Blocked invisible obfuscation characters in URI")
+            }
+
+            val lower = trimmed.lowercase(Locale.ROOT)
+            if (lower.startsWith("intent:") ||
+                lower.startsWith("javascript:") ||
+                lower.startsWith("file:") ||
+                lower.startsWith("content:") ||
+                lower.startsWith("android.intent.")
+            ) {
+                return DeepLinkValidationResult.Blocked("Blocked unsafe URI scheme")
+            }
+
+            if (lower.startsWith("https://") || lower.startsWith("http://")) {
+                return if (hasValidHttpHost(trimmed)) {
+                    DeepLinkValidationResult.Allowed(trimmed, isSettingsAction = false)
+                } else {
+                    DeepLinkValidationResult.Blocked("Blocked malformed HTTP URL")
+                }
+            }
+
+            if (lower.startsWith("geo:")) {
+                return if (trimmed.length > 4) {
+                    DeepLinkValidationResult.Allowed(trimmed, isSettingsAction = false)
+                } else {
+                    DeepLinkValidationResult.Blocked("Blocked empty geo URI")
+                }
+            }
+
+            if (lower.startsWith("android.settings.")) {
+                if (!STRICT_SETTINGS_ACTION_PATTERN.matches(trimmed)) {
+                    return DeepLinkValidationResult.Blocked("Blocked malformed or injected Android settings action")
+                }
+                val suffix = trimmed.removePrefix("android.settings.")
+                if (suffix in SAFE_SETTINGS_ACTIONS) {
+                    return DeepLinkValidationResult.Allowed(trimmed, isSettingsAction = true)
+                }
+                return if (userConfirmed && biometricVerified) {
+                    DeepLinkValidationResult.Allowed(trimmed, isSettingsAction = true)
+                } else {
+                    DeepLinkValidationResult.Blocked("Confirmation required for privileged Android settings action")
+                }
+            }
+
+            if (lower.startsWith("upi:")) {
+                if (trimmed.length <= 4 || trimmed.contains(';')) {
+                    return DeepLinkValidationResult.Blocked("Blocked malformed UPI URI")
+                }
+                return if (userConfirmed && biometricVerified) {
+                    DeepLinkValidationResult.Allowed(trimmed, isSettingsAction = false)
+                } else {
+                    DeepLinkValidationResult.Blocked("Biometric confirmation required for payment URI")
+                }
+            }
+
+            if (lower.startsWith("tel:") ||
+                lower.startsWith("sms:") ||
+                lower.startsWith("smsto:") ||
+                lower.startsWith("mailto:")
+            ) {
+                val payload = trimmed.substringAfter(':', "")
+                if (payload.isEmpty() || payload.contains(';')) {
+                    return DeepLinkValidationResult.Blocked("Blocked malformed sensitive URI")
+                }
+                return if (userConfirmed) {
+                    DeepLinkValidationResult.Allowed(trimmed, isSettingsAction = false)
+                } else {
+                    DeepLinkValidationResult.Blocked("User confirmation required for sensitive URI scheme")
+                }
+            }
+
+            return DeepLinkValidationResult.Blocked("Blocked unsafe URI scheme")
+        }
 
         /**
          * Allowlist check for deepLinkUri before firing ACTION_VIEW or settings Intent actions.
-         * Allows https://, http://, geo:, and android.settings.* actions only; rejects
-         * dangerous or unknown schemes (tel:, sms:, upi:, mailto:, intent:, etc.).
          */
-        fun isSafeDeepLink(uriOrAction: String): Boolean {
-            val trimmed = uriOrAction.trim()
-            if (trimmed.isEmpty()) return false
-            val lower = trimmed.lowercase(Locale.US)
-            return when {
-                lower.startsWith("https://") -> true
-                lower.startsWith("http://") -> true
-                lower.startsWith("geo:") -> true
-                trimmed.startsWith("android.settings.") && SAFE_SETTINGS_ACTION_PATTERN.matches(trimmed) -> true
-                else -> false
+        fun isSafeDeepLink(
+            uriOrAction: String,
+            userConfirmed: Boolean = false,
+            biometricVerified: Boolean = false,
+        ): Boolean = validateDeepLink(uriOrAction, userConfirmed, biometricVerified) is DeepLinkValidationResult.Allowed
+
+        private fun hasValidHttpHost(trimmedUri: String): Boolean {
+            val afterScheme = trimmedUri.substringAfter("://", missingDelimiterValue = "")
+            if (afterScheme.isEmpty()) return false
+            val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+            if (authority.isEmpty()) return false
+            val hostPort = authority.substringAfterLast('@')
+            if (hostPort.isEmpty()) return false
+            val host = if (hostPort.startsWith('[')) {
+                val closeIdx = hostPort.indexOf(']')
+                if (closeIdx <= 1) return false
+                hostPort.substring(1, closeIdx)
+            } else {
+                hostPort.substringBefore(':')
             }
+            return host.isNotBlank() && !host.startsWith('.') && host != "." && host != ".."
         }
 
         private val PRIORITY_STT_APPS = setOf(

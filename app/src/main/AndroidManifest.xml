@@ -36,6 +36,13 @@
             android:exported="true"
             android:label="@string/fixture_title" />
 
+        <activity
+            android:name=".ui.BiometricConfirmActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.SkydiveMobile.Translucent" />
+
         <service
             android:name=".system.SkydiveAccessibilityService"
             android:exported="true"

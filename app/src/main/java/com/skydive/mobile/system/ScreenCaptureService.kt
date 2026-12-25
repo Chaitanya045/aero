@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
@@ -25,6 +26,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.util.DisplayMetrics
+import android.view.Display
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -65,8 +67,9 @@ data class CapturedFrame(
 }
 
 /**
- * Android 14-16 compliant MediaProjection foreground service with change-gated JPEG encoding
- * and FLAG_SECURE black-frame detection.
+ * Android 14-16 compliant MediaProjection foreground service (API 28-29 primary / API 30+ fallback
+ * when AccessibilityService.takeScreenshot() is unavailable), featuring clean orientation/rotation
+ * VirtualDisplay resizing, raw bitmap single-pass handoff, and FLAG_SECURE black-frame detection.
  */
 class ScreenCaptureService : Service() {
 
@@ -79,6 +82,11 @@ class ScreenCaptureService : Service() {
     private var projectionCallback: MediaProjection.Callback? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var displayListener: DisplayManager.DisplayListener? = null
+
+    private var currentTargetW: Int = 0
+    private var currentTargetH: Int = 0
+    private var currentDensityDpi: Int = 0
 
     private var reusableBitmap: Bitmap? = null
     private var rowBuffer: ByteArray? = null
@@ -108,10 +116,27 @@ class ScreenCaptureService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        resizeProjectionIfNeeded()
+    }
+
     override fun onDestroy() {
         stopping.set(true)
         cleanupResources()
         super.onDestroy()
+    }
+
+    /**
+     * Returns an immutable-safe ARGB_8888 copy of the latest non-secure raw frame bitmap so
+     * [SomAnnotator.processBitmapSinglePass] can resize, annotate, mask PII, and encode once
+     * without double-JPEG loss.
+     */
+    fun copyLatestRawBitmap(): Bitmap? = synchronized(captureLock) {
+        if (stopping.get() || inSecureFrameState) return@synchronized null
+        val bmp = reusableBitmap ?: return@synchronized null
+        if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return@synchronized null
+        runCatching { bmp.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
     }
 
     private fun promoteToForeground() {
@@ -218,12 +243,19 @@ class ScreenCaptureService : Service() {
             override fun onStop() {
                 Handler(Looper.getMainLooper()).post { stopCaptureAndSelf() }
             }
+
+            override fun onCapturedContentResize(width: Int, height: Int) {
+                resizeProjectionIfNeeded()
+            }
         }
         projectionCallback = callback
         projection.registerCallback(callback, handler)
 
         val (targetW, targetH) = computeScaledDimensions()
         val densityDpi = resources.displayMetrics.densityDpi
+        currentTargetW = targetW
+        currentTargetH = targetH
+        currentDensityDpi = densityDpi
 
         val reader = ImageReader.newInstance(targetW, targetH, PixelFormat.RGBA_8888, MAX_IMAGES)
         reader.setOnImageAvailableListener({ availableReader ->
@@ -250,8 +282,72 @@ class ScreenCaptureService : Service() {
         }
 
         virtualDisplay = display
+        registerDisplayRotationListener(handler)
+        activeInstance = this
         runningFlag.set(true)
         onCaptureStateChanged?.invoke(true)
+    }
+
+    private fun registerDisplayRotationListener(handler: Handler) {
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager ?: return
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId == Display.DEFAULT_DISPLAY) {
+                    resizeProjectionIfNeeded()
+                }
+            }
+        }
+        displayListener = listener
+        runCatching { dm.registerDisplayListener(listener, handler) }
+    }
+
+    private fun resizeProjectionIfNeeded() {
+        synchronized(captureLock) {
+            if (stopping.get()) return
+            val vd = virtualDisplay ?: return
+            val handler = captureHandler ?: return
+            val (newW, newH) = computeScaledDimensions()
+            val newDpi = resources.displayMetrics.densityDpi
+            if (newW == currentTargetW && newH == currentTargetH && newDpi == currentDensityDpi) {
+                return
+            }
+
+            val oldReader = imageReader
+            val newReader = runCatching {
+                ImageReader.newInstance(newW, newH, PixelFormat.RGBA_8888, MAX_IMAGES)
+            }.getOrNull() ?: return
+
+            newReader.setOnImageAvailableListener({ availableReader ->
+                processAvailableImage(availableReader)
+            }, handler)
+
+            val resized = runCatching {
+                vd.resize(newW, newH, newDpi)
+                vd.surface = newReader.surface
+                true
+            }.getOrDefault(false)
+
+            if (!resized) {
+                runCatching { newReader.close() }
+                return
+            }
+
+            imageReader = newReader
+            currentTargetW = newW
+            currentTargetH = newH
+            currentDensityDpi = newDpi
+            lastEncodedHash = 0L
+            lastEncodedAtMs = 0L
+            reusableBitmap?.let { if (!it.isRecycled) it.recycle() }
+            reusableBitmap = null
+
+            runCatching {
+                oldReader?.setOnImageAvailableListener(null, null)
+                oldReader?.close()
+            }
+        }
     }
 
     private fun computeScaledDimensions(): Pair<Int, Int> {
@@ -333,7 +429,7 @@ class ScreenCaptureService : Service() {
 
                     if (!needsEncode || stopping.get()) return
 
-                    val jpegBytes = encodeRgbaToJpeg(buffer, width, height, pixelStride, rowStride)
+                    val jpegBytes = copyAndEncodeRgbaToJpeg(buffer, width, height, pixelStride, rowStride)
                     if (stopping.get()) return
                     lastEncodedHash = frameHash
                     lastEncodedAtMs = nowMs
@@ -401,7 +497,7 @@ class ScreenCaptureService : Service() {
         return meanLuma to hash
     }
 
-    private fun encodeRgbaToJpeg(
+    private fun copyAndEncodeRgbaToJpeg(
         buffer: ByteBuffer,
         width: Int,
         height: Int,
@@ -476,6 +572,15 @@ class ScreenCaptureService : Service() {
 
     private fun cleanupResources() {
         val wasRunning = runningFlag.getAndSet(false)
+        if (activeInstance === this) {
+            activeInstance = null
+        }
+
+        displayListener?.let { listener ->
+            val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            runCatching { dm?.unregisterDisplayListener(listener) }
+        }
+        displayListener = null
 
         synchronized(captureLock) {
             runCatching { virtualDisplay?.release() }
@@ -507,6 +612,9 @@ class ScreenCaptureService : Service() {
             }
             reusableBitmap = null
             rowBuffer = null
+            currentTargetW = 0
+            currentTargetH = 0
+            currentDensityDpi = 0
             lastEncodedHash = 0L
             lastEncodedAtMs = 0L
             inSecureFrameState = false
@@ -533,11 +641,14 @@ class ScreenCaptureService : Service() {
         private const val SAMPLE_GRID_SIZE = 32
         private const val SECURE_LUMA_THRESHOLD = 2.0
         private const val CHANGE_GATE_INTERVAL_MS = 1_200L
-        private const val JPEG_QUALITY = 72
+        private const val JPEG_QUALITY = 75
         private const val FNV_OFFSET_BASIS = -3750763034362895579L
         private const val FNV_PRIME = 1099511628211L
 
         private val runningFlag = AtomicBoolean(false)
+
+        @Volatile
+        private var activeInstance: ScreenCaptureService? = null
 
         @Volatile
         private var latestCapturedFrame: CapturedFrame? = null
@@ -552,6 +663,8 @@ class ScreenCaptureService : Service() {
             get() = runningFlag.get()
 
         fun latestFrame(): CapturedFrame? = latestCapturedFrame
+
+        fun latestRawBitmapCopy(): Bitmap? = activeInstance?.copyLatestRawBitmap()
 
         fun start(context: Context, resultCode: Int, data: Intent) {
             val intent = Intent(context.applicationContext, ScreenCaptureService::class.java).apply {

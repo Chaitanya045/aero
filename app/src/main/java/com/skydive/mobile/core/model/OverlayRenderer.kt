@@ -13,4 +13,8 @@ interface OverlayRenderer {
     fun showDryRunPreview(bounds: UiRect, label: String)
     fun clearHighlights()
     fun currentInteractiveBounds(): List<UiRect>
+    suspend fun <T> withOverlaySuspended(
+        settleMs: Long = 35L,
+        block: suspend () -> T,
+    ): T = block()
 }

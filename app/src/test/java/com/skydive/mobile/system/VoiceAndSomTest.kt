@@ -336,8 +336,10 @@ class VoiceAndSomTest {
         assertTrue(IntentShortcutRunner.isSafeDeepLink("http://example.com"))
         assertTrue(IntentShortcutRunner.isSafeDeepLink("geo:0,0?q=coffee"))
         assertTrue(IntentShortcutRunner.isSafeDeepLink("android.settings.WIFI_SETTINGS"))
-        assertTrue(IntentShortcutRunner.isSafeDeepLink("android.settings.action.MANAGE_OVERLAY_PERMISSION"))
+        assertTrue(IntentShortcutRunner.isSafeDeepLink("android.settings.BLUETOOTH_SETTINGS"))
 
+        assertFalse(IntentShortcutRunner.isSafeDeepLink("android.settings.action.MANAGE_OVERLAY_PERMISSION"))
+        assertFalse(IntentShortcutRunner.isSafeDeepLink("android.settings.WIFI_SETTINGS;reboot"))
         assertFalse(IntentShortcutRunner.isSafeDeepLink("tel:911"))
         assertFalse(IntentShortcutRunner.isSafeDeepLink("sms:5551234"))
         assertFalse(IntentShortcutRunner.isSafeDeepLink("upi://pay?pa=test@upi"))

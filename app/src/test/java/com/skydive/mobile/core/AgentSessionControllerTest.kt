@@ -42,6 +42,7 @@ class AgentSessionControllerTest {
         var onExecuteAction: ((UiAction) -> Unit)? = null,
     ) : DeviceDriver {
         val executedActions = mutableListOf<UiAction>()
+        val executedWithFlags = mutableListOf<Triple<UiAction, Boolean, Boolean>>()
         val settledActions = mutableListOf<UiAction>()
         val guideHighlights = mutableListOf<Triple<UiRect, String, String>>()
         val dryRunPreviews = mutableListOf<Pair<UiRect, String>>()
@@ -57,9 +58,14 @@ class AgentSessionControllerTest {
             return snapshotToReturn
         }
 
-        override suspend fun executeAction(action: UiAction): ActionResult {
+        override suspend fun executeAction(
+            action: UiAction,
+            userConfirmed: Boolean,
+            biometricVerified: Boolean,
+        ): ActionResult {
             executeActionException?.let { throw it }
             executedActions += action
+            executedWithFlags += Triple(action, userConfirmed, biometricVerified)
             onExecuteAction?.invoke(action)
             return ActionResult(succeeded = true, message = "Executed ${action.intentReason}", dispatchMs = 18L)
         }
@@ -1200,6 +1206,66 @@ class AgentSessionControllerTest {
         assertTrue(firstJob.isCancelled)
         assertEquals(1, driver.executedActions.size)
         assertTrue(driver.executedActions.single() is UiAction.Tap)
+    }
+
+    @Test
+    fun confirmedDeepLinkPassesUserConfirmedAndBiometricVerifiedOnlyOnApproval() = runTest {
+        val driver = FakeDeviceDriver()
+        val cloud = FakeCloudPlanner { call ->
+            if (call.stepIndex == 1) {
+                CloudPlanResult(
+                    action = UiAction.OpenApp(
+                        appName = "UPI",
+                        deepLinkUri = "upi://pay?pa=alice@upi&am=100",
+                        intentReason = "Open UPI payment",
+                    ),
+                    spokenReply = "Opening UPI",
+                    modelId = "gpt-6-luna",
+                    transportMs = 20L,
+                    inferenceMs = 80L,
+                    estimatedCostUsd = 0.001,
+                )
+            } else {
+                CloudPlanResult(
+                    action = UiAction.FinishTask("Done"),
+                    spokenReply = "Done",
+                    modelId = "gpt-6-luna",
+                    transportMs = 10L,
+                    inferenceMs = 50L,
+                    estimatedCostUsd = 0.001,
+                )
+            }
+        }
+        val controller = AgentSessionController(
+            driver = driver,
+            cloudPlanner = cloud,
+            scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob()),
+        )
+
+        // 1. Unconfirmed benign OpenApp passes userConfirmed=false, biometricVerified=false.
+        val openMapsJob = controller.submitUserCommand("open maps")
+        advanceUntilIdle()
+        openMapsJob.join()
+        assertEquals(1, driver.executedWithFlags.size)
+        assertFalse(driver.executedWithFlags[0].second)
+        assertFalse(driver.executedWithFlags[0].third)
+
+        // 2. Payment deep link pauses in AwaitingConfirm and ONLY passes (true, true) after approval.
+        val payJob = controller.submitUserCommand("pay alice 100 rupees on upi")
+        advanceUntilIdle()
+        payJob.join()
+        assertTrue(controller.snapshot.value.state is AgentState.AwaitingConfirm)
+        assertEquals(1, driver.executedWithFlags.size)
+
+        val approveJob = controller.approvePendingConfirm()
+        advanceUntilIdle()
+        approveJob.join()
+        assertEquals(2, driver.executedWithFlags.size)
+        val (approvedAction, confirmed, biometric) = driver.executedWithFlags[1]
+        assertTrue(approvedAction is UiAction.OpenApp)
+        assertEquals("upi://pay?pa=alice@upi&am=100", (approvedAction as UiAction.OpenApp).deepLinkUri)
+        assertTrue("Expected userConfirmed=true after approvePendingConfirm()", confirmed)
+        assertTrue("Expected biometricVerified=true when ConfirmRequest.requiresBiometric=true", biometric)
     }
 
     companion object {

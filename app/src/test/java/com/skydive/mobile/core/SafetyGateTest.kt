@@ -274,7 +274,6 @@ class SafetyGateTest {
             "tel:+15551234567",
             "sms:+15551234567",
             "mailto:alex@example.com",
-            "intent:#Intent;action=android.intent.action.CALL;end",
         )
         for (uri in sensitiveSchemes) {
             val decision = gate.evaluate(
@@ -283,6 +282,19 @@ class SafetyGateTest {
                 mode = ExecutionMode.ACT,
             )
             assertTrue("Expected RequireConfirm for sensitive scheme $uri", decision is SafetyDecision.RequireConfirm)
+        }
+
+        val blockedIntentSchemes = listOf(
+            "intent:#Intent;action=android.intent.action.CALL;end",
+            "android.intent.action.CALL",
+        )
+        for (uri in blockedIntentSchemes) {
+            val decision = gate.evaluate(
+                action = UiAction.OpenApp(appName = "App", deepLinkUri = uri),
+                snapshot = snap,
+                mode = ExecutionMode.ACT,
+            )
+            assertTrue("Expected Block for dangerous intent scheme $uri (got $decision)", decision is SafetyDecision.Block)
         }
     }
 
@@ -676,5 +688,45 @@ class SafetyGateTest {
             "Coordinate hit-testing must resolve to higher-layer smallest interactive 'Pay $50' button",
             coordDecision is SafetyDecision.RequireConfirm,
         )
+    }
+
+    @Test
+    fun gatesPrivilegedSettingsAppNamesWhenDeepLinkUriIsNullAndAllowsBenignSettings() {
+        val snap = baseSnapshot()
+        val privilegedAppNames = listOf(
+            "accessibility settings",
+            "Accessibility Settings",
+            "ac\u200bcessibility settings",
+            "security settings",
+            "privacy settings",
+            "app settings",
+            "developer options",
+            "device admin",
+            "location settings",
+        )
+        for (name in privilegedAppNames) {
+            val decision = gate.evaluate(
+                action = UiAction.OpenApp(appName = name, deepLinkUri = null),
+                snapshot = snap,
+                mode = ExecutionMode.ACT,
+                userCommand = "open $name",
+            )
+            assertTrue(
+                "Expected RequireConfirm for privileged settings appName '$name' (got $decision)",
+                decision is SafetyDecision.RequireConfirm,
+            )
+            assertTrue((decision as SafetyDecision.RequireConfirm).request.requiresBiometric)
+        }
+
+        val benignSettingsNames = listOf("wifi settings", "display settings", "sound settings", "settings")
+        for (name in benignSettingsNames) {
+            val decision = gate.evaluate(
+                action = UiAction.OpenApp(appName = name, deepLinkUri = null),
+                snapshot = snap,
+                mode = ExecutionMode.ACT,
+                userCommand = "open $name",
+            )
+            assertEquals("Expected Allow for benign settings appName '$name'", SafetyDecision.Allow, decision)
+        }
     }
 }

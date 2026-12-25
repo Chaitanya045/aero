@@ -5,8 +5,17 @@ package com.skydive.mobile.core.model
  */
 interface DeviceDriver {
     suspend fun captureSnapshot(includeScreenshot: Boolean): ScreenSnapshot
-    suspend fun executeAction(action: UiAction): ActionResult
+    suspend fun executeAction(
+        action: UiAction,
+        userConfirmed: Boolean = false,
+        biometricVerified: Boolean = false,
+    ): ActionResult
     suspend fun waitForUiSettle(action: UiAction) {}
+    suspend fun hideKeyboard(): Boolean = false
+    suspend fun refreshWebView(): Boolean = false
+    suspend fun clickNode(nodeId: Int): ActionResult =
+        ActionResult(succeeded = false, message = "clickNode not supported")
+    suspend fun captureOnDemandVisual(snapshot: ScreenSnapshot? = null): ByteArray? = null
     fun showGuideHighlight(bounds: UiRect, label: String, spokenHint: String)
     fun showDryRunPreview(bounds: UiRect, label: String)
     fun clearOverlays()
