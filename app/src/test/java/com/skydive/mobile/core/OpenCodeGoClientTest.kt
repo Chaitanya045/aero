@@ -158,8 +158,9 @@ class OpenCodeGoClientTest {
 
         val result = client.planNextAction("tap search", snapshot, ExecutionMode.ACT)
         val tap = result.action as UiAction.Tap
-        assertEquals(540, tap.x)
-        assertEquals(500, tap.y)
+        // AccessibilityTraversalGuard.fromNormalizedPoint(500, 250, 1080, 2000) maps 0..999 -> (541, 501).
+        assertEquals(541, tap.x)
+        assertEquals(501, tap.y)
         assertEquals("Search", tap.label)
     }
 
@@ -578,5 +579,260 @@ class OpenCodeGoClientTest {
         val lpResult = client.planNextAction("long press ghost", snapshot, ExecutionMode.ACT)
         val lpSpeak = lpResult.action as UiAction.SpeakOnly
         assertEquals("Could not pinpoint target coordinates.", lpSpeak.message)
+    }
+
+    @Test
+    fun retriesHttp429WithBackoffAndFallsBackAcrossModelsAutomatically() = runBlocking {
+        // Primary model deepseek-v4.1-flash-fast gets 3 consecutive 429s (initial + 2 retries),
+        // then automatic fallback to qwen3.8-flash succeeds!
+        repeat(3) {
+            server.enqueue(MockResponse().setResponseCode(429).setBody("""{"error":"rate_limited"}"""))
+        }
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "model": "qwen3.8-flash",
+                  "usage": { "prompt_tokens": 220, "completion_tokens": 30 },
+                  "choices": [{
+                    "message": {
+                      "role": "assistant",
+                      "tool_calls": [{
+                        "id": "call_fb",
+                        "type": "function",
+                        "function": {
+                          "name": "finish_task",
+                          "arguments": "{\"summary\": \"Recovered via fallback model.\"}"
+                        }
+                      }]
+                    }
+                  }]
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val observedDelays = mutableListOf<Long>()
+        val client = OpenCodeGoClient(
+            configProvider = {
+                CloudConfig(
+                    baseUrl = server.url("/zen/go/v1").toString(),
+                    apiKey = "test-key",
+                    modelId = "deepseek-v4.1-flash-fast",
+                )
+            },
+            maxRetriesPerModel = 2,
+            baseBackoffMs = 50L,
+            delayFn = { ms -> observedDelays += ms },
+            jitterProvider = { 1.0 },
+        )
+        val snapshot = ScreenSnapshot(
+            generation = 1L,
+            timestampMs = 1000L,
+            packageName = "com.example.app",
+            screenWidth = 1080,
+            screenHeight = 2400,
+            nodes = emptyList(),
+        )
+
+        val batch = client.planNextActions("complete task", snapshot, ExecutionMode.ACT)
+        assertEquals("qwen3.8-flash", batch.modelId)
+        assertEquals("deepseek-v4.1-flash-fast", batch.fellBackFromModel)
+        assertEquals(2, batch.retriedCount)
+        assertEquals(listOf(50L, 100L), observedDelays)
+        assertTrue(batch.primaryAction is UiAction.FinishTask)
+
+        // Verify first 3 requests targeted deepseek-v4.1-flash-fast and 4th targeted qwen3.8-flash.
+        val reqModels = (1..4).map {
+            val req = server.takeRequest()
+            json.parseToJsonElement(req.body.readUtf8()).jsonObject["model"]!!.jsonPrimitive.content
+        }
+        assertEquals(
+            listOf("deepseek-v4.1-flash-fast", "deepseek-v4.1-flash-fast", "deepseek-v4.1-flash-fast", "qwen3.8-flash"),
+            reqModels,
+        )
+    }
+
+    @Test
+    fun exposesAllNewToolsParsesTypedActionsAndRedactsUntrustedScreenData() = runBlocking {
+        val snapshot = ScreenSnapshot(
+            generation = 1L,
+            timestampMs = 1000L,
+            packageName = "com.example.shop",
+            screenWidth = 1080,
+            screenHeight = 2400,
+            nodes = listOf(
+                UiNode(id = 2, text = "OTP is 839201", bounds = UiRect(40, 200, 1000, 300), clickable = false),
+                UiNode(id = 5, text = "Checkout", bounds = UiRect(100, 1800, 980, 1940), clickable = true),
+                UiNode(id = 8, text = "Feed", bounds = UiRect(0, 300, 1080, 1750), scrollable = true),
+            ),
+        )
+        val client = OpenCodeGoClient(
+            config = CloudConfig(
+                baseUrl = server.url("/zen/go/v1").toString(),
+                apiKey = "test-key",
+                modelId = "deepseek-v4.1-flash-fast",
+            ),
+        )
+
+        fun enqueueTool(name: String, argsJson: String) {
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """
+                    {
+                      "model": "deepseek-v4.1-flash-fast",
+                      "choices": [{
+                        "message": {
+                          "role": "assistant",
+                          "tool_calls": [{
+                            "id": "call_$name",
+                            "type": "function",
+                            "function": { "name": "$name", "arguments": $argsJson }
+                          }]
+                        }
+                      }]
+                    }
+                    """.trimIndent(),
+                ),
+            )
+        }
+
+        enqueueTool("swipe", """"{\"start_x\": 500, \"start_y\": 800, \"end_x\": 500, \"end_y\": 200, \"duration_ms\": 300}"""")
+        enqueueTool("click_node", """"{\"node_id\": 5, \"label\": \"Checkout\"}"""")
+        enqueueTool("scroll_node", """"{\"node_id\": 8, \"direction\": \"DOWN\"}"""")
+        enqueueTool("hide_keyboard", """"{\"reason\": \"Dismiss IME\"}"""")
+        enqueueTool("refresh_webview", """"{\"reason\": \"Hydrate page\"}"""")
+        enqueueTool("remember", """"{\"note\": \"Order #4421\"}"""")
+        enqueueTool("launch_deep_link", """"{\"uri\": \"android.settings.WIFI_SETTINGS\", \"app_name\": \"Wi-Fi\"}"""")
+
+        val swipe = client.planNextAction("swipe up", snapshot, ExecutionMode.ACT).action as UiAction.Swipe
+        assertEquals(541, swipe.startX)
+        assertEquals(1922, swipe.startY)
+        assertEquals(541, swipe.endX)
+        assertEquals(480, swipe.endY)
+
+        // Inspect first request payload: tool schemas + PII-redacted <untrusted_screen_data> priority tree.
+        val firstReq = json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
+        val toolNames = firstReq["tools"]!!.jsonArray.map {
+            it.jsonObject["function"]!!.jsonObject["name"]!!.jsonPrimitive.content
+        }.toSet()
+        assertTrue(
+            toolNames.containsAll(
+                listOf("swipe", "click_node", "scroll_node", "hide_keyboard", "refresh_webview", "remember", "launch_deep_link"),
+            ),
+        )
+        val userPrompt = firstReq["messages"]!!.jsonArray[1].jsonObject["content"]!!.jsonPrimitive.content
+        assertTrue(userPrompt.contains("<untrusted_screen_data>"))
+        assertTrue(userPrompt.contains("[Coords: 0..999]"))
+        assertTrue(userPrompt.contains("[REDACTED_OTP]"))
+        assertTrue(!userPrompt.contains("839201"))
+
+        val clickNode = client.planNextAction("click checkout", snapshot, ExecutionMode.ACT).action as UiAction.ClickNode
+        assertEquals(5, clickNode.nodeId)
+        assertEquals("Checkout", clickNode.label)
+
+        val scrollNode = client.planNextAction("scroll feed", snapshot, ExecutionMode.ACT).action as UiAction.ScrollNode
+        assertEquals(8, scrollNode.nodeId)
+        assertEquals(com.skydive.mobile.core.model.ScrollDirection.DOWN, scrollNode.direction)
+
+        assertTrue(client.planNextAction("hide kb", snapshot, ExecutionMode.ACT).action is UiAction.HideKeyboard)
+        assertTrue(client.planNextAction("refresh", snapshot, ExecutionMode.ACT).action is UiAction.RefreshWebView)
+
+        val remember = client.planNextAction("remember order", snapshot, ExecutionMode.ACT).action as UiAction.Remember
+        assertEquals("Order #4421", remember.note)
+
+        val deepLink = client.planNextAction("open wifi", snapshot, ExecutionMode.ACT).action as UiAction.OpenApp
+        assertEquals("Wi-Fi", deepLink.appName)
+        assertEquals("android.settings.WIFI_SETTINGS", deepLink.deepLinkUri)
+    }
+
+    @Test
+    fun parsesGuardedTwoActionMicroBatchesAndKeepsStaticSystemPrefixAcrossModes() = runBlocking {
+        val snapshot = ScreenSnapshot(
+            generation = 1L,
+            timestampMs = 1000L,
+            packageName = "com.example.mail",
+            screenWidth = 1080,
+            screenHeight = 2400,
+            nodes = listOf(
+                UiNode(id = 3, text = "Search mail", bounds = UiRect(100, 200, 980, 320), clickable = true, editable = true),
+            ),
+        )
+        val client = OpenCodeGoClient(
+            config = CloudConfig(
+                baseUrl = server.url("/zen/go/v1").toString(),
+                apiKey = "test-key",
+                modelId = "deepseek-v4.1-flash-fast",
+            ),
+        )
+
+        // Safe 2-action batch: tap + type_text
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "model": "deepseek-v4.1-flash-fast",
+                  "choices": [{
+                    "message": {
+                      "role": "assistant",
+                      "tool_calls": [
+                        { "id": "c1", "type": "function", "function": { "name": "tap", "arguments": "{\"node_id\": 3}" } },
+                        { "id": "c2", "type": "function", "function": { "name": "type_text", "arguments": "{\"text\": \"invoice\", \"target_node_id\": 3}" } }
+                      ]
+                    }
+                  }]
+                }
+                """.trimIndent(),
+            ),
+        )
+        // Unsafe 2-action batch (open_app + tap) must be trimmed to 1 action.
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "model": "deepseek-v4.1-flash-fast",
+                  "choices": [{
+                    "message": {
+                      "role": "assistant",
+                      "tool_calls": [
+                        { "id": "c3", "type": "function", "function": { "name": "open_app", "arguments": "{\"app_name\": \"Maps\"}" } },
+                        { "id": "c4", "type": "function", "function": { "name": "tap", "arguments": "{\"node_id\": 3}" } }
+                      ]
+                    }
+                  }]
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val actBatch = client.planNextActions(
+            userCommand = "search invoice",
+            snapshot = snapshot,
+            mode = ExecutionMode.ACT,
+            context = com.skydive.mobile.core.model.CloudPlanContext(
+                infoPoolBlock = "Goal: search invoice\nNotes:\n  - Q4 report",
+                installedApps = listOf("Gmail", "Maps"),
+                failureStreakDirective = "STRATEGY SWITCH REQUIRED: test directive",
+            ),
+        )
+        assertEquals(2, actBatch.actions.size)
+        assertTrue(actBatch.actions[0] is UiAction.Tap)
+        assertTrue(actBatch.actions[1] is UiAction.TypeText)
+
+        val guideBatch = client.planNextActions("open maps", snapshot, ExecutionMode.GUIDE)
+        assertEquals(1, guideBatch.actions.size)
+        assertTrue(guideBatch.actions[0] is UiAction.OpenApp)
+
+        // Verify messages[0] system prompt is byte-for-byte identical across ACT and GUIDE modes!
+        val req1 = json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
+        val req2 = json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
+        val sys1 = req1["messages"]!!.jsonArray[0].jsonObject["content"]!!.jsonPrimitive.content
+        val sys2 = req2["messages"]!!.jsonArray[0].jsonObject["content"]!!.jsonPrimitive.content
+        assertEquals(sys1, sys2)
+
+        val user1 = req1["messages"]!!.jsonArray[1].jsonObject["content"]!!.jsonPrimitive.content
+        assertTrue(user1.contains("Working memory (InfoPool):"))
+        assertTrue(user1.contains("Installed Apps: Gmail, Maps"))
+        assertTrue(user1.contains("Directive: STRATEGY SWITCH REQUIRED: test directive"))
     }
 }

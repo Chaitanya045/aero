@@ -259,7 +259,11 @@ class MutatingActionIdempotencyLock(
                 buildString {
                     append(targetLabel).append(' ')
                     append(action.intentReason).append(' ')
-                    if (action is UiAction.Tap) append(action.label)
+                    when (action) {
+                        is UiAction.Tap -> append(action.label)
+                        is UiAction.ClickNode -> append(action.label)
+                        else -> Unit
+                    }
                 },
             )
             return when {

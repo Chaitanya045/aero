@@ -100,7 +100,13 @@ class AndroidDeviceDriver(
         )
     }
 
-    override suspend fun captureOnDemandVisual(snapshot: ScreenSnapshot?): ByteArray? {
+    override suspend fun captureOnDemandVisual(snapshot: ScreenSnapshot?): ByteArray? =
+        captureOnDemandVisual(snapshot, emptyList())
+
+    override suspend fun captureOnDemandVisual(
+        snapshot: ScreenSnapshot?,
+        redactionRects: List<UiRect>,
+    ): ByteArray? {
         val service = SkydiveAccessibilityService.instance
         val (screenWidth, screenHeight) = if (snapshot != null && snapshot.screenWidth > 0 && snapshot.screenHeight > 0) {
             snapshot.screenWidth to snapshot.screenHeight
@@ -119,6 +125,11 @@ class AndroidDeviceDriver(
             nodes = nodes,
         )
         val redacted = piiRedactor.redact(tempSnapshot)
+        val combinedRects = if (redactionRects.isEmpty()) {
+            redacted.redactionRects
+        } else {
+            (redacted.redactionRects + redactionRects).distinct()
+        }
         val overlayBounds = activeOverlayRenderer()?.currentInteractiveBounds().orEmpty()
         val outcome = captureSinglePassVisualInternal(
             service = service,
@@ -126,7 +137,7 @@ class AndroidDeviceDriver(
             screenWidth = screenWidth,
             screenHeight = screenHeight,
             overlayBounds = overlayBounds,
-            piiRedactionRects = redacted.redactionRects,
+            piiRedactionRects = combinedRects,
         )
         return if (outcome.secureBlocked) null else outcome.jpegBytes
     }
@@ -144,6 +155,17 @@ class AndroidDeviceDriver(
             service.clickNode(nodeId)
         }
     }
+
+    override suspend fun scrollNode(nodeId: Int, direction: ScrollDirection): ActionResult {
+        val startedAt = SystemClock.elapsedRealtime()
+        val service = SkydiveAccessibilityService.instance ?: return accessibilityUnavailableResult(startedAt)
+        return withOverlaySuspendedIfAttached {
+            service.scrollNode(nodeId = nodeId, direction = direction, allowGestureFallback = true)
+        }
+    }
+
+    override fun listTopAppNames(limit: Int): List<String> =
+        intentShortcutRunner.listTopAppNames(limit)
 
     override suspend fun waitForUiSettle(action: UiAction) {
         val service = SkydiveAccessibilityService.instance
@@ -165,6 +187,7 @@ class AndroidDeviceDriver(
             }
 
             is UiAction.Tap,
+            is UiAction.ClickNode,
             is UiAction.LongPress,
             is UiAction.GoBack,
             -> {
@@ -180,6 +203,7 @@ class AndroidDeviceDriver(
             }
 
             is UiAction.Scroll,
+            is UiAction.ScrollNode,
             is UiAction.Swipe,
             -> {
                 if (service != null) {
@@ -205,7 +229,22 @@ class AndroidDeviceDriver(
                 }
             }
 
+            is UiAction.HideKeyboard,
+            is UiAction.RefreshWebView,
+            -> {
+                if (service != null) {
+                    service.waitForUiSettle(
+                        minWaitMs = 150L,
+                        quietWindowMs = 220L,
+                        maxWaitMs = 800L,
+                    )
+                } else {
+                    delay(180L)
+                }
+            }
+
             is UiAction.Wait,
+            is UiAction.Remember,
             is UiAction.FinishTask,
             is UiAction.AskUser,
             is UiAction.SpeakOnly,
@@ -238,6 +277,10 @@ class AndroidDeviceDriver(
                         service.performTap(action.x, action.y, nodeId = action.nodeId)
                     }
                 }
+            }
+
+            is UiAction.ClickNode -> {
+                clickNode(action.nodeId)
             }
 
             is UiAction.LongPress -> {
@@ -281,6 +324,10 @@ class AndroidDeviceDriver(
                 }
             }
 
+            is UiAction.ScrollNode -> {
+                scrollNode(action.nodeId, action.direction)
+            }
+
             is UiAction.TypeText -> {
                 if (service == null) {
                     if (SkydiveImeService.isActive() && SkydiveImeService.commitAtomicText(action.text, action.submit)) {
@@ -291,6 +338,40 @@ class AndroidDeviceDriver(
                 } else {
                     service.typeInto(action.text, action.submit, action.targetNodeId)
                 }
+            }
+
+            is UiAction.HideKeyboard -> {
+                if (service == null) {
+                    accessibilityUnavailableResult(startedAt)
+                } else {
+                    val ok = hideKeyboard()
+                    ActionResult(
+                        succeeded = ok,
+                        message = if (ok) "Hid on-screen keyboard" else "Could not hide keyboard",
+                        dispatchMs = elapsedSince(startedAt),
+                    )
+                }
+            }
+
+            is UiAction.RefreshWebView -> {
+                if (service == null) {
+                    accessibilityUnavailableResult(startedAt)
+                } else {
+                    val ok = refreshWebView()
+                    ActionResult(
+                        succeeded = ok,
+                        message = if (ok) "Refreshed web content" else "Could not refresh web content",
+                        dispatchMs = elapsedSince(startedAt),
+                    )
+                }
+            }
+
+            is UiAction.Remember -> {
+                ActionResult(
+                    succeeded = true,
+                    message = "Saved working note: ${action.note.take(80)}",
+                    dispatchMs = elapsedSince(startedAt),
+                )
             }
 
             is UiAction.OpenApp -> {

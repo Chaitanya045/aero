@@ -30,6 +30,12 @@ sealed interface UiAction {
         override val intentReason: String = "Tap target",
     ) : UiAction
 
+    data class ClickNode(
+        val nodeId: Int,
+        val label: String = "",
+        override val intentReason: String = "Click target node",
+    ) : UiAction
+
     data class LongPress(
         val x: Int,
         val y: Int,
@@ -52,11 +58,30 @@ sealed interface UiAction {
         override val intentReason: String = "Scroll screen",
     ) : UiAction
 
+    data class ScrollNode(
+        val nodeId: Int,
+        val direction: ScrollDirection,
+        override val intentReason: String = "Scroll container",
+    ) : UiAction
+
     data class TypeText(
         val text: String,
         val submit: Boolean = false,
         val targetNodeId: Int? = null,
         override val intentReason: String = "Enter text",
+    ) : UiAction
+
+    data class HideKeyboard(
+        override val intentReason: String = "Hide on-screen keyboard",
+    ) : UiAction
+
+    data class RefreshWebView(
+        override val intentReason: String = "Refresh web content",
+    ) : UiAction
+
+    data class Remember(
+        val note: String,
+        override val intentReason: String = "Save working note",
     ) : UiAction
 
     data class OpenApp(

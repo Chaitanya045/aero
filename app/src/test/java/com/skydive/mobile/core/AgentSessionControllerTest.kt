@@ -2,14 +2,20 @@ package com.skydive.mobile.core.state
 
 import com.skydive.mobile.core.model.ActionResult
 import com.skydive.mobile.core.model.AgentState
+import com.skydive.mobile.core.model.CloudPlanBatch
+import com.skydive.mobile.core.model.CloudPlanContext
 import com.skydive.mobile.core.model.CloudPlanResult
 import com.skydive.mobile.core.model.CloudPlanner
 import com.skydive.mobile.core.model.DeviceDriver
 import com.skydive.mobile.core.model.ExecutionMode
+import com.skydive.mobile.core.model.OpenCodeGoModels
 import com.skydive.mobile.core.model.ScreenSnapshot
+import com.skydive.mobile.core.model.ScrollDirection
 import com.skydive.mobile.core.model.UiAction
 import com.skydive.mobile.core.model.UiNode
 import com.skydive.mobile.core.model.UiRect
+import com.skydive.mobile.core.router.SafetyDecision
+import com.skydive.mobile.core.router.SafetyGate
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -35,6 +41,7 @@ class AgentSessionControllerTest {
         val stepIndex: Int,
         val maxSteps: Int,
         val reflectionHint: String?,
+        val context: CloudPlanContext = CloudPlanContext(),
     )
 
     private class FakeDeviceDriver(
@@ -47,16 +54,32 @@ class AgentSessionControllerTest {
         val guideHighlights = mutableListOf<Triple<UiRect, String, String>>()
         val dryRunPreviews = mutableListOf<Pair<UiRect, String>>()
         val spokenMessages = mutableListOf<String>()
+        val captureIncludeScreenshotFlags = mutableListOf<Boolean>()
+        val onDemandVisualCalls = mutableListOf<Pair<ScreenSnapshot?, List<UiRect>>>()
+        var visualBytesToReturn: ByteArray? = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x01, 0xFF.toByte(), 0xD9.toByte())
+        var topAppNames: List<String> = listOf("Maps", "YouTube", "Gmail")
         var abortCount = 0
         var clearOverlayCount = 0
         var captureSnapshotException: Throwable? = null
         var executeActionException: Throwable? = null
+        var executeActionResultOverride: ((UiAction) -> ActionResult?)? = null
         var waitForUiSettleBlock: (suspend (UiAction) -> Unit)? = null
 
         override suspend fun captureSnapshot(includeScreenshot: Boolean): ScreenSnapshot {
             captureSnapshotException?.let { throw it }
+            captureIncludeScreenshotFlags += includeScreenshot
             return snapshotToReturn
         }
+
+        override suspend fun captureOnDemandVisual(
+            snapshot: ScreenSnapshot?,
+            redactionRects: List<UiRect>,
+        ): ByteArray? {
+            onDemandVisualCalls += snapshot to redactionRects
+            return visualBytesToReturn
+        }
+
+        override fun listTopAppNames(limit: Int): List<String> = topAppNames.take(limit)
 
         override suspend fun executeAction(
             action: UiAction,
@@ -67,6 +90,7 @@ class AgentSessionControllerTest {
             executedActions += action
             executedWithFlags += Triple(action, userConfirmed, biometricVerified)
             onExecuteAction?.invoke(action)
+            executeActionResultOverride?.invoke(action)?.let { return it }
             return ActionResult(succeeded = true, message = "Executed ${action.intentReason}", dispatchMs = 18L)
         }
 
@@ -108,8 +132,14 @@ class AgentSessionControllerTest {
             )
         },
     ) : CloudPlanner {
+        var batchBlock: (suspend (PlanCall) -> CloudPlanBatch)? = null
         var callCount = 0
+        var cancelRequestCount = 0
         val recordedCalls = mutableListOf<PlanCall>()
+
+        override fun cancelActiveRequest() {
+            cancelRequestCount++
+        }
 
         override suspend fun planNextAction(
             userCommand: String,
@@ -132,6 +162,56 @@ class AgentSessionControllerTest {
             )
             recordedCalls += call
             return planBlock(call)
+        }
+
+        override suspend fun planNextActions(
+            userCommand: String,
+            snapshot: ScreenSnapshot,
+            mode: ExecutionMode,
+            history: List<String>,
+            stepIndex: Int,
+            maxSteps: Int,
+            reflectionHint: String?,
+            context: CloudPlanContext,
+        ): CloudPlanBatch {
+            val customBatch = batchBlock
+            if (customBatch != null) {
+                callCount++
+                val call = PlanCall(
+                    userCommand = userCommand,
+                    snapshot = snapshot,
+                    mode = mode,
+                    history = history,
+                    stepIndex = stepIndex,
+                    maxSteps = maxSteps,
+                    reflectionHint = reflectionHint,
+                    context = context,
+                )
+                recordedCalls += call
+                return customBatch(call)
+            }
+            callCount++
+            val call = PlanCall(
+                userCommand = userCommand,
+                snapshot = snapshot,
+                mode = mode,
+                history = history,
+                stepIndex = stepIndex,
+                maxSteps = maxSteps,
+                reflectionHint = reflectionHint,
+                context = context,
+            )
+            recordedCalls += call
+            val single = planBlock(call)
+            return CloudPlanBatch(
+                actions = listOf(single.action),
+                spokenReply = single.spokenReply,
+                modelId = single.modelId,
+                transportMs = single.transportMs,
+                inferenceMs = single.inferenceMs,
+                estimatedCostUsd = single.estimatedCostUsd,
+                rawError = single.rawError,
+            )
         }
     }
 
@@ -416,7 +496,7 @@ class AgentSessionControllerTest {
 
         assertEquals(3, cloud.callCount)
         assertEquals(listOf(1, 2, 3), cloud.recordedCalls.map { it.stepIndex })
-        assertEquals(10, cloud.recordedCalls.first().maxSteps)
+        assertEquals(AgentSessionController.MAX_AUTONOMOUS_STEPS, cloud.recordedCalls.first().maxSteps)
         assertTrue(cloud.recordedCalls[1].history.size == 1)
         assertTrue(cloud.recordedCalls[2].history.size == 2)
 
@@ -1266,6 +1346,502 @@ class AgentSessionControllerTest {
         assertEquals("upi://pay?pa=alice@upi&am=100", (approvedAction as UiAction.OpenApp).deepLinkUri)
         assertTrue("Expected userConfirmed=true after approvePendingConfirm()", confirmed)
         assertTrue("Expected biometricVerified=true when ConfirmRequest.requiresBiometric=true", biometric)
+    }
+
+    @Test
+    fun treeFirstSkipsVisionOnLabeledScreenAndTriggersOnBlindSpots() = runTest {
+        val labeledScreen = ScreenSnapshot(
+            generation = 1L,
+            timestampMs = 1000L,
+            packageName = "com.example.shop",
+            screenWidth = 1080,
+            screenHeight = 2400,
+            nodes = listOf(
+                UiNode(id = 1, text = "Search", bounds = UiRect(40, 120, 900, 220), clickable = true),
+                UiNode(id = 2, text = "Cart", bounds = UiRect(920, 120, 1040, 220), clickable = true),
+                UiNode(id = 3, text = "Deals", bounds = UiRect(40, 300, 500, 420), clickable = true),
+            ),
+            meanLuma = 120.0,
+        )
+        val blindCanvasScreen = ScreenSnapshot(
+            generation = 2L,
+            timestampMs = 2000L,
+            packageName = "com.example.fluttergame",
+            screenWidth = 1080,
+            screenHeight = 2400,
+            nodes = listOf(
+                UiNode(id = 1, text = "", className = "io.flutter.embedding.android.FlutterView", bounds = UiRect(0, 0, 1080, 2400)),
+            ),
+            meanLuma = 120.0,
+        )
+
+        lateinit var driver: FakeDeviceDriver
+        driver = FakeDeviceDriver(
+            snapshotToReturn = labeledScreen,
+            onExecuteAction = { driver.snapshotToReturn = blindCanvasScreen },
+        )
+        val cloud = FakeCloudPlanner { call ->
+            if (call.stepIndex == 1) {
+                CloudPlanResult(
+                    action = UiAction.ClickNode(nodeId = 3, label = "Deals", intentReason = "Open Deals"),
+                    spokenReply = "Opening Deals",
+                    modelId = OpenCodeGoModels.DEFAULT_VISION_MODEL,
+                    transportMs = 15L,
+                    inferenceMs = 90L,
+                    estimatedCostUsd = 0.0002,
+                )
+            } else {
+                CloudPlanResult(
+                    action = UiAction.FinishTask("Inspected canvas screen."),
+                    spokenReply = "Inspected canvas screen.",
+                    modelId = OpenCodeGoModels.DEFAULT_VISION_MODEL,
+                    transportMs = 15L,
+                    inferenceMs = 90L,
+                    estimatedCostUsd = 0.0002,
+                )
+            }
+        }
+        val controller = AgentSessionController(
+            driver = driver,
+            cloudPlanner = cloud,
+            scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob()),
+        )
+
+        val job = controller.submitUserCommand("open deals and inspect canvas")
+        advanceUntilIdle()
+        job.join()
+
+        // Never requested eager includeScreenshot=true on captureSnapshot.
+        assertTrue(driver.captureIncludeScreenshotFlags.all { !it })
+        // Step 1 (labeled screen) -> 0 vision calls (jpegBytes == null).
+        assertNull(cloud.recordedCalls[0].snapshot.jpegBytes)
+        // Step 2 (zero interactive nodes blind spot) -> 1 on-demand vision call (jpegBytes != null).
+        assertEquals(1, driver.onDemandVisualCalls.size)
+        assertNotNull(cloud.recordedCalls[1].snapshot.jpegBytes)
+    }
+
+    @Test
+    fun piiRedactorScrubsTreeBeforeCloudAndPassesRedactionRectsToVision() = runTest {
+        val piiBlindSpotScreen = ScreenSnapshot(
+            generation = 1L,
+            timestampMs = 1000L,
+            packageName = "com.example.console",
+            screenWidth = 1080,
+            screenHeight = 2400,
+            nodes = listOf(
+                UiNode(id = 1, text = "OTP is 741928", bounds = UiRect(60, 220, 900, 320)),
+                UiNode(id = 2, text = "Key sk-proj-9Xk2mNpQ7vR4tL8wZ1aB", bounds = UiRect(60, 360, 900, 460)),
+            ),
+            meanLuma = 120.0,
+        )
+        val driver = FakeDeviceDriver(snapshotToReturn = piiBlindSpotScreen)
+        val cloud = FakeCloudPlanner { _ ->
+            CloudPlanResult(
+                action = UiAction.FinishTask("Checked console."),
+                spokenReply = "Checked console.",
+                modelId = OpenCodeGoModels.DEFAULT_VISION_MODEL,
+                transportMs = 15L,
+                inferenceMs = 80L,
+                estimatedCostUsd = 0.0002,
+            )
+        }
+        val controller = AgentSessionController(
+            driver = driver,
+            cloudPlanner = cloud,
+            scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob()),
+        )
+
+        val job = controller.submitUserCommand("check my console status")
+        advanceUntilIdle()
+        job.join()
+
+        val sentNodes = cloud.recordedCalls.single().snapshot.nodes
+        assertTrue(sentNodes.none { it.text.contains("741928") })
+        assertTrue(sentNodes.none { it.text.contains("sk-proj-9Xk2mNpQ") })
+        assertTrue(sentNodes.any { it.text.contains("[REDACTED_OTP]") })
+        assertTrue(sentNodes.any { it.text.contains("[REDACTED_TOKEN]") })
+        assertEquals(1, driver.onDemandVisualCalls.size)
+        assertEquals(2, driver.onDemandVisualCalls.single().second.size)
+    }
+
+    @Test
+    fun slowAsyncDeleteBlockedByIdempotencyLockAndNeverDoubleExecutes() = runTest {
+        var fakeClock = 10_000L
+        val docListSnap = ScreenSnapshot(
+            generation = 1L,
+            timestampMs = 1000L,
+            packageName = "com.example.docs",
+            screenWidth = 1080,
+            screenHeight = 2400,
+            nodes = listOf(
+                UiNode(id = 1, text = "Draft Proposal", bounds = UiRect(40, 200, 700, 320), clickable = true, uid = "u_doc"),
+                UiNode(id = 2, text = "Delete Draft", bounds = UiRect(740, 200, 1020, 320), clickable = true, uid = "u_del"),
+            ),
+            meanLuma = 120.0,
+        )
+        val deletedSnap = docListSnap.copy(
+            generation = 2L,
+            nodes = listOf(
+                UiNode(id = 3, text = "No drafts remaining", bounds = UiRect(40, 200, 700, 320), clickable = false),
+            ),
+        )
+
+        lateinit var driver: FakeDeviceDriver
+        driver = FakeDeviceDriver(snapshotToReturn = docListSnap)
+        val cloud = FakeCloudPlanner { call ->
+            if (call.snapshot.nodes.any { it.id == 2 }) {
+                CloudPlanResult(
+                    action = UiAction.Tap(880, 260, nodeId = 2, label = "Delete Draft", intentReason = "Delete Draft"),
+                    spokenReply = "Deleting draft",
+                    modelId = OpenCodeGoModels.DEFAULT_VISION_MODEL,
+                    transportMs = 15L,
+                    inferenceMs = 80L,
+                    estimatedCostUsd = 0.0002,
+                )
+            } else {
+                CloudPlanResult(
+                    action = UiAction.FinishTask("Draft deleted cleanly."),
+                    spokenReply = "Draft deleted cleanly.",
+                    modelId = OpenCodeGoModels.DEFAULT_VISION_MODEL,
+                    transportMs = 15L,
+                    inferenceMs = 80L,
+                    estimatedCostUsd = 0.0002,
+                )
+            }
+        }
+        val controller = AgentSessionController(
+            driver = driver,
+            cloudPlanner = cloud,
+            scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob()),
+            clockMs = { fakeClock },
+            staleReobserveDelayMs = 10L,
+        )
+
+        // Step 1 triggers RequireConfirm for Delete Draft.
+        val job = controller.submitUserCommand("delete the draft proposal")
+        advanceUntilIdle()
+        job.join()
+        assertTrue(controller.snapshot.value.state is AgentState.AwaitingConfirm)
+
+        // Approve delete; backend is slow (2.5s), so screen still shows "Delete Draft" on Step 2!
+        // Idempotency lock blocks duplicate execution on Step 2, waits, and never double-deletes.
+        driver.waitForUiSettleBlock = { fakeClock += 2_500L }
+        val approveJob = controller.approvePendingConfirm()
+        advanceUntilIdle()
+        approveJob.join()
+
+        // Delete Draft must have been executed AT MOST ONCE even though the planner tried to delete again!
+        assertEquals(1, driver.executedActions.size)
+        assertTrue(
+            "Expected H06 IDEMPOTENCY_GUARD step when planner retried slow delete",
+            controller.snapshot.value.steps.any { it.routeBadge.contains("IDEMPOTENCY_GUARD") },
+        )
+        assertNotNull(deletedSnap)
+    }
+
+    @Test
+    fun midBatchSurprisePopupAbortsStepTwoImmediately() = runTest {
+        val searchSnap = ScreenSnapshot(
+            generation = 1L,
+            timestampMs = 1000L,
+            packageName = "com.example.shop",
+            screenWidth = 1080,
+            screenHeight = 2400,
+            nodes = listOf(
+                UiNode(id = 1, text = "Search", bounds = UiRect(80, 180, 1000, 300), clickable = true, editable = true, windowLayer = 1, uid = "u_search"),
+                UiNode(id = 2, text = "Cart", bounds = UiRect(880, 40, 1040, 140), clickable = true, windowLayer = 1, uid = "u_cart"),
+            ),
+            meanLuma = 120.0,
+        )
+        val popupSnap = searchSnap.copy(
+            generation = 2L,
+            nodes = listOf(
+                UiNode(id = 99, text = "Allow notifications?", bounds = UiRect(100, 700, 980, 1300), clickable = true, windowLayer = 4, windowType = "SYSTEM", uid = "u_popup"),
+            ) + searchSnap.nodes,
+        )
+
+        lateinit var driver: FakeDeviceDriver
+        driver = FakeDeviceDriver(
+            snapshotToReturn = searchSnap,
+            onExecuteAction = { action ->
+                if (action is UiAction.Tap && action.nodeId == 1) {
+                    // Surprise higher-layer popup appears right after step 1 tap!
+                    driver.snapshotToReturn = popupSnap
+                }
+            },
+        )
+        val cloud = FakeCloudPlanner().apply {
+            batchBlock = { call ->
+                if (call.stepIndex == 1) {
+                    CloudPlanBatch(
+                        actions = listOf(
+                            UiAction.Tap(540, 240, nodeId = 1, label = "Search", intentReason = "Focus Search"),
+                            UiAction.TypeText(text = "running shoes", targetNodeId = 1, intentReason = "Type running shoes"),
+                        ),
+                        spokenReply = "Searching running shoes",
+                        modelId = OpenCodeGoModels.DEFAULT_VISION_MODEL,
+                        transportMs = 15L,
+                        inferenceMs = 90L,
+                        estimatedCostUsd = 0.0003,
+                    )
+                } else {
+                    CloudPlanBatch(
+                        actions = listOf(UiAction.FinishTask("Paused for popup.")),
+                        spokenReply = "Paused for popup.",
+                        modelId = OpenCodeGoModels.DEFAULT_VISION_MODEL,
+                        transportMs = 15L,
+                        inferenceMs = 80L,
+                        estimatedCostUsd = 0.0002,
+                    )
+                }
+            }
+        }
+        val controller = AgentSessionController(
+            driver = driver,
+            cloudPlanner = cloud,
+            scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob()),
+        )
+
+        val job = controller.submitUserCommand("search for running shoes in shop")
+        advanceUntilIdle()
+        job.join()
+
+        // Step 1 Tap ran, Step 2 TypeText was ABORTED by MidBatchGuard!
+        assertEquals(1, driver.executedActions.size)
+        assertTrue(driver.executedActions.single() is UiAction.Tap)
+        assertTrue(controller.snapshot.value.steps.any { it.routeBadge.contains("BATCH_ABORT") })
+        assertTrue(cloud.recordedCalls[1].reflectionHint.orEmpty().contains("Mid-batch step 2 aborted"))
+    }
+
+    @Test
+    fun resumableAskUserPreservesOriginalGoalAcrossMicTapAndAnswer() = runTest {
+        val snap = ScreenSnapshot(
+            generation = 1L,
+            timestampMs = 1000L,
+            packageName = "com.example.mail",
+            screenWidth = 1080,
+            screenHeight = 2400,
+            nodes = listOf(
+                UiNode(id = 1, text = "Alex Chen", bounds = UiRect(80, 300, 980, 420), clickable = true),
+                UiNode(id = 2, text = "Alex Rivera", bounds = UiRect(80, 440, 980, 560), clickable = true),
+            ),
+            meanLuma = 120.0,
+        )
+        val driver = FakeDeviceDriver(snapshotToReturn = snap)
+        val cloud = FakeCloudPlanner { call ->
+            if (call.stepIndex == 1) {
+                CloudPlanResult(
+                    action = UiAction.AskUser("Which Alex — Alex Chen or Alex Rivera?"),
+                    spokenReply = "Which Alex — Alex Chen or Alex Rivera?",
+                    modelId = OpenCodeGoModels.DEFAULT_VISION_MODEL,
+                    transportMs = 15L,
+                    inferenceMs = 80L,
+                    estimatedCostUsd = 0.0002,
+                )
+            } else {
+                CloudPlanResult(
+                    action = UiAction.FinishTask("Resumed goal for ${call.userCommand}."),
+                    spokenReply = "Resumed goal for ${call.userCommand}.",
+                    modelId = OpenCodeGoModels.DEFAULT_VISION_MODEL,
+                    transportMs = 15L,
+                    inferenceMs = 80L,
+                    estimatedCostUsd = 0.0002,
+                )
+            }
+        }
+        val controller = AgentSessionController(
+            driver = driver,
+            cloudPlanner = cloud,
+            scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob()),
+        )
+
+        val job1 = controller.submitUserCommand("email Q4 budget report to Alex")
+        advanceUntilIdle()
+        job1.join()
+        assertNotNull(controller.infoPool.pendingAskUser)
+
+        // User taps mic (startListeningSession) before speaking their answer — must NOT wipe pendingAskUser!
+        controller.startListeningSession("Listening...")
+        assertNotNull(controller.infoPool.pendingAskUser)
+
+        val job2 = controller.submitUserCommand("Alex Chen")
+        advanceUntilIdle()
+        job2.join()
+
+        // Step 2 must resume the ORIGINAL goal, with the user's answer in InfoPool!
+        assertEquals(2, cloud.recordedCalls.size)
+        assertEquals("email Q4 budget report to Alex", cloud.recordedCalls[1].userCommand)
+        assertTrue(cloud.recordedCalls[1].context.infoPoolBlock.contains("Alex Chen"))
+        assertEquals(
+            AgentState.Listening("Resumed goal for email Q4 budget report to Alex.", isMicActive = false),
+            controller.snapshot.value.state,
+        )
+    }
+
+    @Test
+    fun failureStreakBreakerEscalatesToFrontierVlmAndVisionAfterTwoFailures() = runTest {
+        val labeledSnap = ScreenSnapshot(
+            generation = 1L,
+            timestampMs = 1000L,
+            packageName = "com.example.app",
+            screenWidth = 1080,
+            screenHeight = 2400,
+            nodes = listOf(
+                UiNode(id = 1, text = "Submit Form", bounds = UiRect(100, 400, 500, 520), clickable = true),
+                UiNode(id = 2, text = "Reset", bounds = UiRect(540, 400, 900, 520), clickable = true),
+            ),
+            meanLuma = 120.0,
+        )
+        val driver = FakeDeviceDriver(snapshotToReturn = labeledSnap).apply {
+            executeActionResultOverride = {
+                ActionResult(succeeded = false, message = "Gesture rejected", dispatchMs = 12L)
+            }
+        }
+        val cloud = FakeCloudPlanner { call ->
+            if (call.stepIndex <= 2) {
+                CloudPlanResult(
+                    action = UiAction.ClickNode(nodeId = 2, label = "Reset", intentReason = "Click Reset"),
+                    spokenReply = "Clicking Reset",
+                    modelId = call.context.preferredModelId ?: OpenCodeGoModels.DEFAULT_VISION_MODEL,
+                    transportMs = 15L,
+                    inferenceMs = 80L,
+                    estimatedCostUsd = 0.0002,
+                )
+            } else {
+                CloudPlanResult(
+                    action = UiAction.FinishTask("Switched strategy with frontier VLM."),
+                    spokenReply = "Switched strategy with frontier VLM.",
+                    modelId = call.context.preferredModelId ?: OpenCodeGoModels.DEFAULT_VISION_MODEL,
+                    transportMs = 15L,
+                    inferenceMs = 120L,
+                    estimatedCostUsd = 0.0004,
+                )
+            }
+        }
+        val controller = AgentSessionController(
+            driver = driver,
+            cloudPlanner = cloud,
+            scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob()),
+            staleReobserveDelayMs = 0L,
+        )
+
+        val job = controller.submitUserCommand("reset the form fields")
+        advanceUntilIdle()
+        job.join()
+
+        assertEquals(3, cloud.recordedCalls.size)
+        // Step 1 & 2 on labeled screen: no vision escalation yet.
+        assertNull(cloud.recordedCalls[0].context.preferredModelId)
+        assertNull(cloud.recordedCalls[0].snapshot.jpegBytes)
+        // Step 3 (after 2 consecutive failures on same state): escalated to qwen3.8-flash + vision + directive!
+        assertEquals(OpenCodeGoModels.QWEN_VISION_MODEL, cloud.recordedCalls[2].context.preferredModelId)
+        assertTrue(cloud.recordedCalls[2].context.failureStreakDirective.orEmpty().contains("STRATEGY SWITCH REQUIRED"))
+        assertNotNull(cloud.recordedCalls[2].snapshot.jpegBytes)
+        assertEquals(1, driver.onDemandVisualCalls.size)
+    }
+
+    @Test
+    fun steerCancelsActiveCloudRequestAndRedirectsRunningGoal() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val snap = ScreenSnapshot(
+            generation = 1L,
+            timestampMs = 1000L,
+            packageName = "com.example.travel",
+            screenWidth = 1080,
+            screenHeight = 2400,
+            nodes = listOf(
+                UiNode(id = 1, text = "Flights", bounds = UiRect(60, 200, 480, 320), clickable = true),
+                UiNode(id = 2, text = "Trains", bounds = UiRect(540, 200, 980, 320), clickable = true),
+            ),
+            meanLuma = 120.0,
+        )
+        val driver = FakeDeviceDriver(snapshotToReturn = snap)
+        val cloud = FakeCloudPlanner { call ->
+            if (call.userCommand.contains("flight")) {
+                gate.await()
+                CloudPlanResult(
+                    action = UiAction.Tap(270, 260, nodeId = 1, label = "Flights"),
+                    spokenReply = "Flights",
+                    modelId = OpenCodeGoModels.DEFAULT_VISION_MODEL,
+                    transportMs = 15L,
+                    inferenceMs = 80L,
+                    estimatedCostUsd = 0.0002,
+                )
+            } else {
+                CloudPlanResult(
+                    action = UiAction.FinishTask("Switched to booking train instead."),
+                    spokenReply = "Switched to booking train instead.",
+                    modelId = OpenCodeGoModels.DEFAULT_VISION_MODEL,
+                    transportMs = 15L,
+                    inferenceMs = 80L,
+                    estimatedCostUsd = 0.0002,
+                )
+            }
+        }
+        val controller = AgentSessionController(
+            driver = driver,
+            cloudPlanner = cloud,
+            scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob()),
+        )
+
+        val firstJob = controller.submitUserCommand("book a flight to Boston")
+        testScheduler.runCurrent()
+
+        val steeredJob = controller.steer("actually search trains to Boston instead")
+        gate.complete(Unit)
+        advanceUntilIdle()
+        firstJob.join()
+        steeredJob.join()
+
+        assertTrue(cloud.cancelRequestCount >= 1)
+        assertTrue(firstJob.isCancelled)
+        assertEquals(0, driver.executedActions.size)
+        assertEquals(
+            AgentState.Listening("Switched to booking train instead.", isMicActive = false),
+            controller.snapshot.value.state,
+        )
+        val steeredCall = cloud.recordedCalls.last()
+        assertEquals("actually search trains to Boston instead", steeredCall.userCommand)
+        assertTrue(steeredCall.context.infoPoolBlock.contains("Redirected mid-task"))
+    }
+
+    @Test
+    fun safetyGateGuardsNewTypedUiActionVariantsCleanly() {
+        val gate = SafetyGate()
+        val snap = ScreenSnapshot(
+            generation = 1L,
+            timestampMs = 1000L,
+            packageName = "com.example.shop",
+            screenWidth = 1080,
+            screenHeight = 2400,
+            nodes = listOf(
+                UiNode(id = 1, text = "Pay $49", bounds = UiRect(100, 1800, 980, 1940), clickable = true),
+                UiNode(id = 2, text = "Items List", bounds = UiRect(0, 200, 1080, 1700), scrollable = true),
+            ),
+            overlayExclusionBounds = listOf(UiRect(900, 0, 1080, 200)),
+        )
+
+        // ClickNode undergoes irreversible check just like Tap.
+        assertTrue(gate.evaluate(UiAction.ClickNode(1, "Pay $49"), snap, ExecutionMode.ACT) is SafetyDecision.RequireConfirm)
+        // ClickNode self-click check on own app.
+        assertTrue(
+            gate.evaluate(UiAction.ClickNode(1, "Settings"), snap.copy(packageName = "com.skydive.mobile"), ExecutionMode.ACT)
+                is SafetyDecision.Block,
+        )
+        // ScrollNode is mutating in GUIDE mode, allowed in ACT mode.
+        assertTrue(gate.evaluate(UiAction.ScrollNode(2, ScrollDirection.DOWN), snap, ExecutionMode.GUIDE) is SafetyDecision.Block)
+        assertEquals(SafetyDecision.Allow, gate.evaluate(UiAction.ScrollNode(2, ScrollDirection.DOWN), snap, ExecutionMode.ACT))
+        // HideKeyboard, RefreshWebView, Remember are non-destructive and safe in ACT.
+        assertEquals(SafetyDecision.Allow, gate.evaluate(UiAction.HideKeyboard(), snap, ExecutionMode.ACT))
+        assertEquals(SafetyDecision.Allow, gate.evaluate(UiAction.RefreshWebView(), snap, ExecutionMode.ACT))
+        assertEquals(SafetyDecision.Allow, gate.evaluate(UiAction.Remember("total=$49"), snap, ExecutionMode.ACT))
+        // Dual verifier scope checks.
+        assertTrue(gate.validateApprovalScope(UiAction.ClickNode(1, "Pay $49"), UiAction.ClickNode(1, "Pay $49")))
+        assertFalse(gate.validateApprovalScope(UiAction.ClickNode(1, "Pay $49"), UiAction.ClickNode(2, "Pay $49")))
+        assertTrue(gate.validateApprovalScope(UiAction.ScrollNode(2, ScrollDirection.DOWN), UiAction.ScrollNode(2, ScrollDirection.DOWN)))
+        assertFalse(gate.validateApprovalScope(UiAction.ScrollNode(2, ScrollDirection.DOWN), UiAction.ScrollNode(2, ScrollDirection.UP)))
+        assertTrue(gate.validateApprovalScope(UiAction.Remember("a"), UiAction.Remember("a")))
+        assertFalse(gate.validateApprovalScope(UiAction.Remember("a"), UiAction.Remember("b")))
     }
 
     companion object {
